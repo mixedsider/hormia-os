@@ -2,6 +2,7 @@
 
 - 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
 - 날짜 및 결정 근거: 2026-12-28. [개발 원칙 PR #1](https://github.com/mixedsider/hormia-os/pull/1)과 [기술 스택 PR #4](https://github.com/mixedsider/hormia-os/pull/4)를 첫 [공간 확보 사례](../validation.md)에 적용한다.
+- [검토 PR #5](https://github.com/mixedsider/hormia-os/pull/5)에 승인·기각 근거가 남으면 이 기록과 색인에 반영한다.
 - 관련 문서: [설계 색인](../architecture.md) · [권한과 복구](../control.md) · [의사결정 절차](../../GOVERNANCE.md)
 - 선행 [ADR-0001](0001-development-stack.md)을 구체화하며 대체하거나 상태를 바꾸지 않는다. 후속 ADR은 없다.
 
