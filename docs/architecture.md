@@ -38,6 +38,12 @@ Python은 연구와 실험에, Bash는 빌드와 배포 자동화에 사용한�
 | 기능 목록과 실행 중개기 | 기능 설명을 조회하고 실행 직전에 정책과 작업별 권한을 검사한다. 결과와 부작용을 기록한다. |
 | 자원·모델 관리자 | 남은 시간, 메모리, 가속기 점유, 전력과 비용에 맞춰 모델을 고르거나 추론을 미룬다. 외부 모델 사용은 별도 전송 정책을 따른다. |
 
+## 필요한 기능이 없을 때 · 제안 (`PROPOSED`)
+
+- [ADR-0007](adr/0007-secure-capability-acquisition.md) · [자율 개발과 외부 취득](architecture/capability-acquisition.md): 보고서 도구는 직접 만들어도 메일 전송은 왜 따로 묻는가?
+- [ADR-0008](adr/0008-capability-isolation-and-trust.md) · [격리와 철회](architecture/capability-isolation.md): 검사에서 놓친 기능도 어디까지 접근할 수 있는가?
+- [능력 확장 시험표](architecture/capability-scenarios.md): 건별 승인보다 개입이 줄면서 중지와 복구가 유지되는가?
+
 ## 모델을 바꿔도 이어져야 하는 것
 
 [ADR-0005](adr/0005-memory-architecture.md) · [기억 아키텍처 v0.1](architecture/memory-architecture.md) · [기억 시험표](architecture/memory-scenarios.md) — 경험이 틀리거나 지워지면 다음 판단은 어떻게 달라지는가?

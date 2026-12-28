@@ -15,6 +15,8 @@
 
 - 0005 · [경험의 정정과 삭제를 다음 판단에 반영하는 방법](0005-memory-architecture.md) · 제안 · 독립 검토 대기
 
+능력 확장 관련 제안 (독립 검토 대기): [0007 · 능력의 자율 개발과 안전한 취득](0007-secure-capability-acquisition.md) · [0008 · 능력의 격리와 신뢰 경계](0008-capability-isolation-and-trust.md)
+
 | 번호 | 제목 | 상태 |
 | --- | --- | --- |
 | 0001 | [Hormia OS 개발 기술 스택](0001-development-stack.md) | 제안 · 독립 검토 대기 |
