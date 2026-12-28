@@ -1,7 +1,9 @@
 # 0003 · 인지 커널의 판단과 모델의 역할
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [런타임 설계 PR #5](https://github.com/mixedsider/hormia-os/pull/5)의 공간 확보 사례에 [인지 원칙](../principles/cognitive.md)을 적용한다. [검토 PR #6](https://github.com/mixedsider/hormia-os/pull/6)에 승인·기각 근거가 남으면 색인과 함께 갱신한다.
+- 상태: 승인 (`APPROVED`) · Phase 1 한정 · 무권한 합성 대역에서 다음 범위만 채택한다. 그 밖의 범위는 미승인이다.
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: 규칙 우선, 모델은 제안만 하는 합성 인지. 제안과 판단을 분리해 목표 전이·휴면을 대조. 실모델 연동·집행권 부여는 제외.
+- 최초 제안일 및 근거: 2026-12-28. [런타임 설계 PR #5](https://github.com/mixedsider/hormia-os/pull/5)의 공간 확보 사례에 [인지 원칙](../principles/cognitive.md)을 적용한다. [제안 PR #6](https://github.com/mixedsider/hormia-os/pull/6)
 - 선행 [ADR-0001](0001-development-stack.md)과 [ADR-0002](0002-runtime-boundaries.md)를 구체화한다. 두 제안을 대체하거나 상태를 바꾸지 않는다.
 - 관련 문서: [인지 커널 v0.1](../architecture/cognitive-kernel.md) · [실행 계약](../architecture/runtime.md) · [의사결정 절차](../../GOVERNANCE.md)
 
@@ -35,3 +37,10 @@
 첫 통합과 모델·정책 변경 때 [인지 시험표](../architecture/cognitive-scenarios.md)와 [실행 시험표](../architecture/scenarios.md)를 함께 재현한다. [품질 기준](../principles/quality.md)에 따라 단순 자동화보다 사람의 개입이나 중단을 줄이지 못하거나 비용 상한을 넘으면 채택하지 않는다. 안전 위반 시 즉시 중지·격리하고 [복구 절차](../control.md)에 따라 미결 효과를 대조한다. 검증된 이전 구성이 없으면 재개하지 않는다.
 
 기각 시 기존 실행 계약을 유지한다. 문서 철회는 별도 PR에서 색인과 상세 문서를 함께 되돌린다. 승인 후 변경은 [후속 ADR](README.md)에 이전 절차를 남기고 상호 연결한다.
+
+## 검토 근거와 결정
+
+- **근거** PR [#6](https://github.com/mixedsider/hormia-os/pull/6)에서 혼합형 비교 실험을 제안했다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
+- **질문** 규칙으로 먼저 거르고 모호할 때만 모델 대역에 후보를 요청할까?
+- **결정** Phase 1 무권한 합성 대역 한정 채택. [C01·C02](../architecture/cognitive-scenarios.md)에서 무지시 목표 발견과 무관한 자극에 대한 휴면을 비교할 수 있다.
+- **영향** 규칙만 쓰는 경우와 목표 누락·불필요한 호출을 함께 기록한다.

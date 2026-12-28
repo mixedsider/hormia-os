@@ -1,7 +1,9 @@
 # 0005 · 경험의 정정과 삭제를 다음 판단에 반영하는 방법
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [인지 원칙](../principles/cognitive.md)을 [공간 확보 사례](../validation.md)의 반복 작업에 적용한다. [검토 PR #19](https://github.com/mixedsider/hormia-os/pull/19)의 승인·기각 근거는 [색인](README.md)과 함께 갱신한다.
+- 상태: 승인 (`APPROVED`) · Phase 1 한정 · 무권한 합성 대역에서 다음 범위만 채택한다. 그 밖의 범위는 미승인이다.
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: 합성 기억의 계보·정정·논리 차단. 정정·삭제된 근거의 재사용을 막는 판정만 평가. 물리 삭제 보장·영속 원장은 제외.
+- 최초 제안일 및 근거: 2026-12-28. [인지 원칙](../principles/cognitive.md)을 [공간 확보 사례](../validation.md)의 반복 작업에 적용한다. [제안 PR #19](https://github.com/mixedsider/hormia-os/pull/19) · [색인](README.md)
 - 선행 [ADR-0001](0001-development-stack.md) · [ADR-0002](0002-runtime-boundaries.md) · [ADR-0003](0003-cognitive-kernel.md)을 구체화한다. 대체하거나 상태를 바꾸지 않는다. 후속 ADR은 없다.
 - 관련 문서: [기억 아키텍처](../architecture/memory-architecture.md) · [기억 시험표](../architecture/memory-scenarios.md) · [의사결정](../../GOVERNANCE.md)
 
@@ -33,3 +35,10 @@
 첫 통합, 저장 형식·정책·모델 변경, 복원 실패 때 시험표와 [품질 기준](../principles/quality.md)을 재검토한다. 단순 대안보다 중단이나 개입을 줄이지 못하거나 비용 한도를 넘으면 장기 추론을 채택하지 않는다. 삭제 자료 재노출이나 안전 위반은 한 번으로도 중지·격리한다. 파생본을 폐기하고 현재 제어·삭제 이력과 미결 원장을 대조한 뒤 검증된 구성으로만 복구한다. 입증 불가 시 재개하지 않는다.
 
 기각하면 기존 인지 계약을 유지한다. 문서 철회는 별도 PR로 색인과 함께 되돌린다. 승인 후 대체 시 후속 ADR에 이전 절차와 삭제 보장 유지 방법을 적고 양방향으로 연결한다.
+
+## 검토 근거와 결정
+
+- **근거** PR [#19](https://github.com/mixedsider/hormia-os/pull/19)에서 경험의 정정과 삭제 조건을 제안했다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
+- **질문** 검증된 이동 이력과 지속 효과 가설을 분리하고, 정정·삭제된 근거가 다음 추천에 쓰이지 않게 할까?
+- **결정** Phase 1 무권한 합성 대역 한정 채택. [M04와 계보·삭제 관련 시험](../architecture/memory-scenarios.md)의 추천 철회와 논리 차단만 합성 입력으로 대조한다.
+- **영향** 근거 판과 의존 목표를 추적한다. 실제 저장 방식과 물리 삭제 보장은 미정이다.
