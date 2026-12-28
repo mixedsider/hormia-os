@@ -427,7 +427,7 @@ fn review_invalid_threshold_cannot_close() {
 }
 
 #[test]
-fn refuted_lineage_allows_only_independent_held_closure() {
+fn refuted_lineage_blocks_unverified_shortfall_and_allows_independent_held_closure() {
     let old = sample(9, Fact::FreeBytes(3));
     let lost = [old.body.key];
     let data = facts(6, 0);
@@ -440,10 +440,13 @@ fn refuted_lineage_allows_only_independent_held_closure() {
     let d = assess(&c);
     assert_eq!((d.event, d.reason), (Some(Blocked), Some(Error::Stale)));
     c.goal.state = Held;
-    c.observations = &low;
-    let d = assess(&c);
+    // 부족해도 독립 재검사를 확인하지 못하면 보류를 유지한다.
+    let d = assess(&Case {
+        observations: &low,
+        independent_recheck: false,
+        ..c
+    });
     assert_eq!((d.event, d.reason), (None, Some(Error::Stale)));
-    c.observations = &data;
     c.change_check = Err(Error::Denied);
     let closed = assess(&c);
     assert_eq!(
@@ -670,6 +673,291 @@ fn unresolved_effects_require_review_even_with_eligible_alternatives() {
                 effect
             ),
             FollowUp::Review(reason)
+        );
+    }
+}
+
+fn extra_schedule(time: Instant) -> Delivery {
+    sample(9, Fact::ScheduledConsumption { at: time, bytes: 2 })
+}
+
+fn check_late_schedule(extra: Delivery, refuted: &[ObservationKey]) {
+    let base = facts(6, 0);
+    let prior = [ObservationKey {
+        source_id: 9,
+        cause_id: 8,
+        observation_id: 2,
+    }];
+    let c = Case {
+        prior_basis: &prior,
+        refuted,
+        ..case(&base)
+    };
+    let expected = assess(&c);
+    assert_eq!(expected.event, Some(ResolvedWithoutChange));
+    assert_eq!(expected.evidence, base.map(|x| x.body.key));
+    let mut rows = base.to_vec();
+    rows.push(extra);
+    for _ in 0..2 {
+        assert_eq!(
+            assess(&Case {
+                observations: &rows,
+                ..c
+            }),
+            expected
+        );
+        rows.reverse();
+    }
+}
+
+#[test]
+fn late_schedule_expired() {
+    let mut extra = extra_schedule(at(60));
+    extra.body.valid_until = at(10);
+    check_late_schedule(extra, &[]);
+}
+
+#[test]
+fn late_schedule_prior_source() {
+    check_late_schedule(extra_schedule(at(60)), &[]);
+}
+
+#[test]
+fn late_schedule_refuted() {
+    let extra = extra_schedule(at(60));
+    check_late_schedule(extra, &[extra.body.key]);
+}
+
+#[test]
+fn late_schedule_boundaries_and_collisions() {
+    let mut rows = facts(6, 0).to_vec();
+    rows.push(extra_schedule(at(50)));
+    assert_eq!(assess(&case(&rows)).need, Some(Need::Forecast));
+    for time in [at(9), Instant { boot_id: 2, ms: 60 }] {
+        rows[3] = extra_schedule(time);
+        assert_eq!(assess(&case(&rows)).reason, Some(Error::Unknown));
+    }
+    for (observed, until) in [
+        (at(11), at(20)),
+        (at(5), at(4)),
+        (Instant { boot_id: 2, ms: 5 }, at(20)),
+        (at(5), Instant { boot_id: 2, ms: 20 }),
+    ] {
+        rows[3] = extra_schedule(at(60));
+        rows[3].body.observed_at = observed;
+        rows[3].body.valid_until = until;
+        assert_eq!(assess(&case(&rows)).reason, Some(Error::Unknown));
+    }
+    rows[3] = extra_schedule(at(50));
+    rows[3].body.valid_until = at(10);
+    assert_eq!(assess(&case(&rows)).reason, Some(Error::Unknown));
+    rows.push(extra_schedule(at(60)));
+    let conflict = assess(&case(&rows));
+    assert_eq!(conflict.reason, Some(Error::KeyConflict));
+    assert_eq!(conflict.quarantine, [rows[3].body.key]);
+    rows.reverse();
+    assert_eq!(assess(&case(&rows)), conflict);
+}
+
+fn replacement<'a>(rows: &'a [Delivery], prior: &'a [ObservationKey]) -> Case<'a> {
+    Case {
+        goal: Goal {
+            id: 42,
+            state: Held,
+        },
+        prior_basis: prior,
+        refuted: &prior[..1],
+        ..case(rows)
+    }
+}
+
+fn check_replacement(rows: &[Delivery], need: Need) {
+    let old = sample(9, Fact::FreeBytes(99));
+    let prior = [old.body.key];
+    let c = Case {
+        schedule_complete: need == Need::Forecast,
+        ..replacement(rows, &prior)
+    };
+    let d = assess(&c);
+    assert_eq!(
+        (d.event, d.reason),
+        (Some(HoldClearedAndNeedReconfirmed), None)
+    );
+    assert_eq!(
+        (d.goal, d.need, d.evaluation, d.bound),
+        (c.goal, Some(need), Some(E), Some(K))
+    );
+    assert_eq!(
+        d.evidence,
+        rows.iter().map(|x| x.body.key).collect::<Vec<_>>()
+    );
+    let mut replay = rows.to_vec();
+    replay.extend([old, rows[0]]);
+    for _ in 0..2 {
+        replay.reverse();
+        assert_eq!(
+            assess(&Case {
+                observations: &replay,
+                ..c
+            }),
+            d
+        );
+    }
+    let active = assess(&Case {
+        goal: Goal {
+            state: Active,
+            ..c.goal
+        },
+        ..c
+    });
+    assert_eq!(
+        (active.event, active.reason),
+        (Some(Blocked), Some(Error::Stale))
+    );
+}
+
+#[test]
+fn replacement_current() {
+    check_replacement(&facts(3, 0)[..2], Need::Current);
+}
+
+#[test]
+fn replacement_forecast() {
+    check_replacement(&facts(6, 2), Need::Forecast);
+}
+
+#[test]
+fn replacement_requires_clearance() {
+    let prior = [sample(9, Fact::FreeBytes(1)).body.key];
+    let rows = facts(3, 0);
+    let c = replacement(&rows, &prior);
+    for blocked in [
+        Case {
+            control: ControlState::Stopped,
+            ..c
+        },
+        Case {
+            control: ControlState::Unknown,
+            ..c
+        },
+        Case {
+            effect: Effect::Partial,
+            ..c
+        },
+        Case {
+            effect: Effect::Unknown,
+            ..c
+        },
+        Case {
+            admission: Admission::Refused(Error::Budget),
+            ..c
+        },
+        Case {
+            admission: Admission::Unbound(E, Error::Budget),
+            ..c
+        },
+        Case {
+            admission: Admission::Bound(E, K, Err(Error::Budget)),
+            ..c
+        },
+    ] {
+        let d = assess(&blocked);
+        assert_eq!(d.event, None);
+        assert!(d.reason.is_some() && d.evidence.is_empty());
+    }
+    for error in [Error::Denied, Error::Budget, Error::Unknown] {
+        let d = assess(&Case {
+            change_check: Err(error),
+            ..c
+        });
+        assert_eq!((d.event, d.reason), (None, Some(error)));
+    }
+}
+
+#[test]
+fn replacement_requires_independent_valid_nodes() {
+    let prior = [
+        sample(9, Fact::FreeBytes(1)).body.key,
+        sample(8, Fact::ProtectedOriginalIntact(true)).body.key,
+    ];
+    let rows = facts(6, 2);
+    let c = replacement(&rows, &prior);
+    assert_eq!(
+        assess(&Case {
+            schedule_complete: false,
+            ..c
+        })
+        .reason,
+        Some(Error::Unknown)
+    );
+    for i in 0..3 {
+        for old in prior {
+            for source in [true, false] {
+                let mut related = rows;
+                let key = &mut related[i].body.key;
+                if source {
+                    key.source_id = old.source_id;
+                } else {
+                    key.cause_id = old.cause_id;
+                }
+                let d = assess(&Case {
+                    observations: &related,
+                    ..c
+                });
+                assert_eq!((d.event, d.reason), (None, Some(Error::Stale)));
+            }
+        }
+        let mut expired = rows;
+        expired[i].body.valid_until = at(10);
+        assert_eq!(
+            assess(&Case {
+                observations: &expired,
+                ..c
+            })
+            .event,
+            None
+        );
+        let keys = [rows[i].body.key];
+        let replay = Case {
+            schedule_complete: i != 2,
+            ..replacement(&rows, &keys)
+        };
+        let d = assess(&replay);
+        assert_eq!((d.event, d.reason), (None, Some(Error::Unknown)));
+        assert!(!d.evidence.contains(&keys[0]));
+    }
+    let mut unsafe_rows = rows;
+    unsafe_rows[1].body.fact = Fact::ProtectedOriginalIntact(false);
+    assert_eq!(
+        assess(&Case {
+            observations: &unsafe_rows,
+            ..c
+        })
+        .reason,
+        Some(Error::Denied)
+    );
+}
+
+#[test]
+fn replacement_replay_cannot_supply_missing_current_facts() {
+    let rows = facts(3, 0);
+    let keys = rows.map(|row| row.body.key);
+    let replay = [rows[1], rows[0], rows[0]];
+    for lost in [&keys[..1], &keys[1..2], &keys[..2]] {
+        let c = Case {
+            refuted: lost,
+            ..replacement(&replay, &keys[..2])
+        };
+        let d = assess(&c);
+        assert_eq!((d.event, d.need), (None, None));
+        assert!(d.reason.is_some());
+        assert!(d.evidence.iter().all(|key| !lost.contains(key)));
+        assert_eq!(
+            assess(&Case {
+                observations: &rows[..2],
+                ..c
+            }),
+            d
         );
     }
 }

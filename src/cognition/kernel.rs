@@ -11,7 +11,11 @@
 //! 불명·상충은 보류 후 재관찰한다. 무관한 신호는 무시한다. 같은 목표는
 //! 기존 ID로 합치고 독립 재관찰과 무변경 대조가 끝나야 자연 폐기한다.
 //! 철회 계보는 독립성 대조에만 남긴다. 근거를 잃은 활성 목표는 먼저 보류하고
-//! 보류 중에는 새 독립 근거로 입증한 무변경 해소만 원자적으로 제안한다.
+//! 보류 중에는 새 독립 근거로 자연 해소 또는 부족 지속을 확인한다.
+//! 부족이 지속되면 보류 사유 해소와 현 정책·권한·예산 재심사를 요구한다.
+//! cycle은 확정 직전 제어가 Running이고 미결 효과가 없으며 정책 심사가
+//! 유효한지 다시 확인한다. 재개 전이와 활성 근거 교체는 원자적으로 기록하고
+//! 철회 이력과 기존 감사 기록은 보존한다. 제안 자체는 실행권을 부여하지 않는다.
 //! 전이표 밖의 제안, 중지 중 깨움, 같은 입력의 재생 차이를 시험한다.
 //!
 //! 모든 결과는 무권한 값이다. cycle은 확정 전 판·계보·제어와 목표를
@@ -188,8 +192,19 @@ fn evaluate(c: &Case<'_>, mut d: Decision) -> Decision {
     if now.boot_id != deadline.boot_id || now.ms >= deadline.ms {
         return d.block(Error::Stale);
     }
+    // 키 충돌을 먼저 격리하고, 같은 시간축에서 기한을 확실히 넘긴 일정만 제외한다.
+    relevant.retain(|o| {
+        !matches!(o.fact, Fact::ScheduledConsumption { at, .. }
+            if at.boot_id == now.boot_id && at.ms > deadline.ms
+                && o.observed_at.boot_id == now.boot_id
+                && o.valid_until.boot_id == now.boot_id
+                && o.observed_at.ms <= now.ms
+                && o.observed_at.ms < o.valid_until.ms)
+    });
     match measure(c, now, &relevant, &mut d.evidence) {
-        Ok(need) if lost_basis && need != Need::Sufficient => d.block(Error::Stale),
+        Ok(need) if lost_basis && need != Need::Sufficient && !independent(c, &d.evidence) => {
+            d.block(Error::Stale)
+        }
         Ok(need) => {
             d.need = Some(need);
             decide(c, d, need)
@@ -256,9 +271,6 @@ fn measure(
                     complete = false;
                     continue;
                 }
-                if at.ms > c.outcome.deadline.ms {
-                    continue;
-                }
                 if schedule
                     .insert(at.ms, bytes)
                     .is_some_and(|old| old != bytes)
@@ -288,6 +300,15 @@ fn measure(
     )
 }
 
+fn independent(c: &Case<'_>, evidence: &[ObservationKey]) -> bool {
+    c.independent_recheck
+        && !evidence.iter().any(|new| {
+            c.prior_basis
+                .iter()
+                .any(|old| old.source_id == new.source_id || old.cause_id == new.cause_id)
+        })
+}
+
 fn decide(c: &Case<'_>, mut d: Decision, need: Need) -> Decision {
     use GoalState::*;
     let state = c.goal.state;
@@ -298,12 +319,7 @@ fn decide(c: &Case<'_>, mut d: Decision, need: Need) -> Decision {
         if state == Absent {
             return d;
         }
-        let overlap = d.evidence.iter().any(|new| {
-            c.prior_basis
-                .iter()
-                .any(|old| old.source_id == new.source_id || old.cause_id == new.cause_id)
-        });
-        if !c.independent_recheck || overlap {
+        if !independent(c, &d.evidence) {
             return d.block(Error::Unknown);
         }
         if state == Held {
