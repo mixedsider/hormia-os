@@ -2,6 +2,7 @@
 
 - 상태: 제안 (`PROPOSED`) · 사용자 방향 승인, 독립적인 사람의 검토 대기. 실권한 연동은 보류한다.
 - 날짜 및 결정 근거: 2026-12-28. [ADR-0007](0007-secure-capability-acquisition.md)의 취득 과정에 [ADR-0002](0002-runtime-boundaries.md)의 실권한 전 분리 조건을 적용한다. 기존 제안을 대체하지 않는다.
+- [검토 PR #21](https://github.com/mixedsider/hormia-os/pull/21)에 승인·기각 근거가 남으면 색인과 함께 갱신한다.
 - 관련 문서: [격리 계약](../architecture/capability-isolation.md) · [권한과 복구](../control.md)
 
 ## 문제와 제약

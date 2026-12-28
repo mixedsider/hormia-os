@@ -2,6 +2,7 @@
 
 - 상태: 제안 (`PROPOSED`) · 사용자 방향 승인, 독립적인 사람의 검토 대기. 구현·실행권 승인이 아니다.
 - 날짜 및 결정 근거: 2026-12-28. 반복 개발의 자유와 권한 확대의 명시적 동의를 [헌장](../principles/constitution.md)에 함께 제안한다.
+- [검토 PR #21](https://github.com/mixedsider/hormia-os/pull/21)에 승인·기각 근거가 남으면 색인과 함께 갱신한다.
 - 관련 결정: [ADR-0001](0001-development-stack.md)의 최소 의존성과 [ADR-0003](0003-cognitive-kernel.md)의 목표 판단을 유지한다. [ADR-0008](0008-capability-isolation-and-trust.md)은 집행 조건이다.
 
 ## 문제와 제약
