@@ -21,6 +21,8 @@ Hormia는 행동을 일으키는 충동과 노력을 떠올리게 하는 [Horme]
 5. [첫 검증 계획 (한국어)](docs/validation.md) — 일반 Linux와의 비교 방법과 미결정 사항
 6. [참고 프로젝트 (한국어)](docs/references.md) — 다른 설계에서 살펴볼 질문과 각 문서의 범위
 
+[개발 원칙 v0.1과 프로젝트 규칙 색인 (한국어)](docs/principles/constitution.md)
+
 ## 라이선스
 
 Hormia OS 프로젝트가 직접 개발한 핵심 소프트웨어에는 [GNU GPL 제3판](LICENSE)만 적용됩니다(SPDX: `GPL-3.0-only`). 제3자 구성 요소는 기존 라이선스 조건을 따르며, 독립 앱에 GPL이 자동으로 적용되지는 않습니다. 문서와 SDK의 별도 라이선스는 아직 정하지 않았습니다.
