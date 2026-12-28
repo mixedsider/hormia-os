@@ -7,31 +7,31 @@
 3. 승인 또는 기각 근거와 PR 링크를 남긴다. 승인된 결정은 구현 PR에서 연결하고 동작 문서와 시험을 함께 갱신한다. 결정의 승인은 [기능 상태](../principles/development.md)의 검증 완료가 아니다.
 4. 결정을 바꾸면 이전 근거를 지우지 않는다. 새 ADR을 승인한 뒤 이전 문서를 대체됨으로 표시하고 양방향 링크를 남긴다.
 
-## 기능 인터페이스 제안 색인
-
-- 0006 · [프로그램 기능의 발견과 실행권 분리](0006-ai-native-system-interface.md) · 제안 · 독립 검토 대기
-
 ## 결정 기록 색인
 
-- 0005 · [경험의 정정과 삭제를 다음 판단에 반영하는 방법](0005-memory-architecture.md) · 제안 · 독립 검토 대기
-
-능력 확장 관련 제안 (독립 검토 대기): [0007 · 능력의 자율 개발과 안전한 취득](0007-secure-capability-acquisition.md) · [0008 · 능력의 격리와 신뢰 경계](0008-capability-isolation-and-trust.md)
+모든 항목은 제안 단계로 독립적인 사람의 검토를 기다린다. 구현·실권한 연동·출시 승인은 별도다.
 
 | 번호 | 제목 | 상태 |
 | --- | --- | --- |
-| 0001 | [Hormia OS 개발 기술 스택](0001-development-stack.md) | 제안 · 독립 검토 대기 |
-| 0002 | [사용자 공간 런타임의 책임과 권한 경계](0002-runtime-boundaries.md) | 제안 · 독립 검토 대기 |
-| 0003 | [인지 커널의 판단과 모델의 역할](0003-cognitive-kernel.md) | 제안 · 독립 검토 대기 |
-| 0004 | [목표를 추천하고 거두는 근거](0004-motivation-drive-system.md) | 제안 · 독립 검토 대기 |
+| 0001 | [Hormia OS 개발 기술 스택](0001-development-stack.md) | 제안 (`PROPOSED`) |
+| 0002 | [사용자 공간 런타임의 책임과 권한 경계](0002-runtime-boundaries.md) | 제안 (`PROPOSED`) |
+| 0003 | [인지 커널의 판단과 모델의 역할](0003-cognitive-kernel.md) | 제안 (`PROPOSED`) |
+| 0004 | [목표를 추천하고 거두는 근거](0004-motivation-drive-system.md) | 제안 (`PROPOSED`) |
+| 0005 | [경험의 정정과 삭제를 다음 판단에 반영하는 방법](0005-memory-architecture.md) | 제안 (`PROPOSED`) |
+| 0006 | [프로그램 기능의 발견과 실행권 분리](0006-ai-native-system-interface.md) | 제안 (`PROPOSED`) |
+| 0007 | [능력의 자율 개발과 안전한 취득](0007-secure-capability-acquisition.md) | 제안 (`PROPOSED`) |
+| 0008 | [능력의 격리와 신뢰 경계](0008-capability-isolation-and-trust.md) | 제안 (`PROPOSED`) |
+| 0009 | [시스템 불변 조건](0009-system-invariants.md) · [교차 시험표](../architecture/cross-subsystem-scenarios.md) | 제안 (`PROPOSED`) |
 
 ## 복사할 양식
 
 ```markdown
 # NNNN · 결정 제목
 
-- 상태: 제안 / 승인 / 기각 / 대체됨
+- 상태: 제안 (`PROPOSED`) / 승인 / 기각 / 대체됨
 - 날짜 및 결정 근거: YYYY-MM-DD, 검토 PR 링크
-- 관련 문서 및 이전·후속 ADR:
+- 관련 문서:
+- 이전·후속 ADR:
 
 ## 문제와 제약
 목적, 현재 관찰, 가정, 적용 범위와 비목표
