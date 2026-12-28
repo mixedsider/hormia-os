@@ -39,18 +39,26 @@ jobs:
           ref: 158b5c6edbe16873cda064421a72ca9829467704
           persist-credentials: false
       - name: Check out the validator from the trusted base
+        id: trusted_base
         if: steps.bootstrap.outcome == 'skipped'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
       - name: Require validator and tests on the trusted revision
+        env:
+          CHECKED_OUT_SHA: ${{ steps.bootstrap.outputs.commit || steps.trusted_base.outputs.commit }}
+          EXPECTED_SHA: ${{ steps.bootstrap.outcome == 'success' && '158b5c6edbe16873cda064421a72ca9829467704' || github.event.pull_request.base.sha }}
         run: |
           if [ ! -s scripts/agent-policy/policy.py ] || [ ! -s tests/agent-policy/test_policy.py ]; then
             echo "Agent policy or tests missing on the trusted revision."
             exit 1
           fi
-          git rev-parse HEAD
+          if [ -z "$CHECKED_OUT_SHA" ] || [ -z "$EXPECTED_SHA" ] || [ "$CHECKED_OUT_SHA" != "$EXPECTED_SHA" ]; then
+            echo "Checkout SHA missing or different from the trusted revision."
+            exit 1
+          fi
+          printf 'Verified SHA: %s\n' "$CHECKED_OUT_SHA"
       - name: Run policy unit tests
         run: python3 -I -B -m unittest discover -s tests/agent-policy
       - name: Check reservations
