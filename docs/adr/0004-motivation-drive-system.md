@@ -1,7 +1,7 @@
 # 0004 · 목표를 추천하고 거두는 근거
 
 - 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [인지 커널 PR #6](https://github.com/mixedsider/hormia-os/pull/6)에서 남긴 동기 판단 문제를 [첫 검증 계획](../validation.md)에 적용한다. 검토 PR에 승인·기각 근거가 남으면 이 기록과 색인에 반영한다.
+- 날짜 및 결정 근거: 2026-12-28. [인지 커널 PR #6](https://github.com/mixedsider/hormia-os/pull/6)에서 남긴 동기 판단 문제를 [첫 검증 계획](../validation.md)에 적용한다. [검토 PR #7](https://github.com/mixedsider/hormia-os/pull/7)에 승인·기각 근거가 남으면 이 기록과 색인에 반영한다.
 - 선행 [ADR-0001](0001-development-stack.md) · [ADR-0002](0002-runtime-boundaries.md) · [ADR-0003](0003-cognitive-kernel.md)을 구체화하며 대체하거나 상태를 바꾸지 않는다. 후속 ADR은 없다.
 - 관련 문서: [동기와 동인](../architecture/motivation-drive-system.md) · [동인 시험표](../architecture/drive-scenarios.md) · [의사결정 절차](../../GOVERNANCE.md)
 
@@ -22,7 +22,7 @@
 
 ## 영향
 
-인지 설계 유지관리자는 출처 독립성, 신선도와 전이 규칙의 버전을 관리하고 변경 전후에 누락·오경보와 재평가 비용을 비교한다. 근거 요약과 중복 방지 기록도 접근·삭제·복구 비용이 든다. 모델 호출, 지속 저장소, 새 서비스나 공개 API를 요구하지 않는다. 기존 `Proposal`, 목표 전이와 원장 소유권을 유지한다.
+인지 설계 유지관리자는 출처 독립성, 신선도와 전이 규칙의 버전을 관리하고 변경 전후에 누락·오경보와 재평가 비용을 비교한다. 근거 요약과 중복 방지 기록도 접근·삭제·복구 비용이 든다. 모델 호출, 별도 저장 엔진, 새 서비스나 공개 API를 요구하지 않는다. 기존 `Proposal`, 목표 전이와 원장 소유권을 유지한다.
 
 ## 검증과 철회
 
