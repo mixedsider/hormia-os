@@ -1,7 +1,7 @@
 # 0001 · Hormia OS 개발 기술 스택
 
 - 상태: 제안 — 사용자가 개발 방향을 확정했으며, 저장소 반영은 독립적인 사람의 PR 검토와 승인 대기 중이다.
-- 날짜 및 결정 근거: 2026-12-28, 사용자가 선택한 아래 열 가지 기준. 승인·기각 근거는 검토 후 기록한다.
+- 날짜 및 결정 근거: 2026-12-28, 사용자가 선택한 아래 열 가지 기준. [검토 PR #4](https://github.com/mixedsider/hormia-os/pull/4)에 승인·기각 근거가 남으면 이 기록에 반영한다.
 - 관련 문서: [사용자 공간 설계](../architecture.md) · [구조와 기능 계약](../principles/architecture.md) · [개발 절차](../principles/development.md)
 - 이전·후속 ADR: 없음
 
