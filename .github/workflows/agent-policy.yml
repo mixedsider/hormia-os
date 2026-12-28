@@ -12,9 +12,19 @@ permissions:
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    container:
+      image: docker.io/library/python:3.13-trixie@sha256:c755b9da2bbf247d2ee0b9ea65436657f28b6e16fe086a8f5a3db99eea1d46de
     timeout-minutes: 10
     steps:
+      - name: Verify Debian 13 userland
+        run: |
+          unset ID VERSION_ID PRETTY_NAME
+          . /etc/os-release
+          printf 'ID=%s\nVERSION_ID=%s\nPRETTY_NAME=%s\n' "$ID" "$VERSION_ID" "$PRETTY_NAME"
+          test "$ID" = debian
+          test "$VERSION_ID" = 13
+
       # Initial main has no validator. Use the reviewed, already-pushed commit
       # only for the approved in-repository #24 branch and exact initial base.
       - name: Check out the reviewed bootstrap validator for issue 24
