@@ -13,6 +13,9 @@
 - [ADR-0003](adr/0003-cognitive-kernel.md): 어떤 판단을 규칙으로 처리하고 언제 모델을 쓸 것인가?
 - [인지 커널 v0.1](architecture/cognitive-kernel.md): 사람의 목적과 관찰에서 목표를 찾고 버리는 과정
 - [인지 시험표](architecture/cognitive-scenarios.md): 새 지시 없는 판단이 실제로 사람에게 도움이 되는지 확인할 증거
+- [ADR-0004](adr/0004-motivation-drive-system.md): 반복 경보와 필요가 지속되는 경우를 왜 구분하는가?
+- [Motivation Engine과 Drive System v0.1](architecture/motivation-drive-system.md): 현재·예측 격차에서 추천과 철회까지의 규칙
+- [동인 시험표](architecture/drive-scenarios.md): 중복·상충·만료와 반례를 재생하는 방법
 
 아래 구성 요소는 책임을 설명한다. 각각을 서비스로 배포한다는 뜻이 아니다. 아직 제품 코드나 제품 시험 결과는 없다.
 
