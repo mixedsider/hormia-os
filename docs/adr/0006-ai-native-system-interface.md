@@ -1,7 +1,7 @@
 # 0006 · 프로그램 기능의 발견과 실행권 분리
 
 - 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현이나 실권한 부여 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [기능 명세 원칙](../principles/architecture.md)을 [공간 확보 사례](../validation.md)에 적용한다. 검토 PR에서 승인·기각 근거가 나오면 색인과 함께 갱신한다.
+- 날짜 및 결정 근거: 2026-12-28. [기능 명세 원칙](../principles/architecture.md)을 [공간 확보 사례](../validation.md)에 적용한다. [검토 PR #20](https://github.com/mixedsider/hormia-os/pull/20)에서 승인·기각 근거가 나오면 색인과 함께 갱신한다.
 - 선행 [ADR-0001](0001-development-stack.md) · [ADR-0002](0002-runtime-boundaries.md) · [ADR-0003](0003-cognitive-kernel.md)을 구체화한다. 대체하는 결정이나 후속 ADR은 없다.
 - 관련 문서: [AI Native System Interface](../architecture/ai-native-system-interface.md) · [시험표](../architecture/interface-scenarios.md) · [의사결정 절차](../../GOVERNANCE.md)
 
