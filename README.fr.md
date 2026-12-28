@@ -21,6 +21,10 @@ Hormia est un nom inventé qui s’inspire de [Horme](https://www.theoi.com/Daim
 5. [Premier plan de validation (en coréen)](docs/validation.md) — comparaison avec une distribution Linux classique et questions ouvertes
 6. [Projets de référence (en coréen)](docs/references.md) — pistes à explorer et portée de chaque source
 
+## Licence
+
+Les logiciels de base développés par le projet Hormia OS sont distribués sous la [GNU GPL version 3](LICENSE) uniquement (SPDX : `GPL-3.0-only`). Les composants tiers conservent leurs conditions de licence d’origine. La GPL ne s’applique pas automatiquement aux applications indépendantes. Les licences distinctes de la documentation et du SDK restent à définir.
+
 ## Sources
 
 [1] https://www.theoi.com/Daimon/Hormes.html

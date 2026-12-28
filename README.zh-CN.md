@@ -21,6 +21,10 @@ Hormia 是一个自创的名字，灵感来自 [Horme](https://www.theoi.com/Dai
 5. [首次验证计划（韩文）](docs/validation.md) — 与常规 Linux 的比较方法及待定事项
 6. [参考项目（韩文）](docs/references.md) — 值得探讨的问题与各份资料的范围
 
+## 许可证
+
+Hormia OS 项目自主开发的核心软件仅采用 [GNU GPL 第 3 版](LICENSE)（SPDX：`GPL-3.0-only`）。第三方组件保留原有的许可条款。GPL 不会自动适用于独立应用。文档和 SDK 的单独许可方案尚未确定。
+
 ## Sources
 
 [1] https://www.theoi.com/Daimon/Hormes.html
