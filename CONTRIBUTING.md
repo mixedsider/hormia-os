@@ -16,3 +16,7 @@
 - [ ] PR에 목적, 변경 범위, 관련 결정, 재현 절차와 실제 결과, 미실행 항목, 위험과 되돌리는 방법을 적었다.
 
 `main`을 대상으로 PR을 열고 [리뷰 절차](GOVERNANCE.md)를 따른다. 직접 푸시와 강제 푸시는 금지한다. AI를 사용한 기여에는 [AI 작업 규칙](AGENTS.md)도 적용한다.
+
+## 에이전트와 협업할 때
+
+[협업 절차](docs/development/multi-agent-workflow.md)에 따라 [양식](.github/ISSUE_TEMPLATE/)으로 이슈를 등록하고 [본문과 라벨](docs/development/issue-management.md)을 정리한다. 이슈 연결 작업은 위 브랜치 유형에 번호를 붙여 `docs/24-agent-workflow`처럼 쓴다. [쓰기 범위](docs/development/code-ownership.md)를 확인하고 [연결 브랜치와 전용 worktree](docs/development/branch-and-worktree.md)를 준비한다. [PR 양식](.github/PULL_REQUEST_TEMPLATE.md)에 실제 이슈 번호와 소유자 ID를 쓴다. 초안 PR도 범위를 예약한다. 작업을 넘길 때는 [인수인계 절차](docs/development/handoff.md)를 따른다.

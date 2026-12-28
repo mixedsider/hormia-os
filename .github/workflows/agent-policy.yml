@@ -1,0 +1,49 @@
+name: Agent policy
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Initial main has no validator. Use the reviewed, already-pushed commit
+      # only for the approved in-repository #24 branch and exact initial base.
+      - name: Check out the reviewed bootstrap validator for issue 24
+        id: bootstrap
+        if: >-
+          github.repository == 'mixedsider/hormia-os' &&
+          github.event.pull_request.base.sha == 'fd3170e968003b6b143c515afe8905af8aa6ab82' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.ref == 'docs/24-agent-workflow'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 158b5c6edbe16873cda064421a72ca9829467704
+          persist-credentials: false
+      - name: Check out the validator from the trusted base
+        if: steps.bootstrap.outcome == 'skipped'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Require validator and tests on the trusted revision
+        run: |
+          if [ ! -s scripts/agent-policy/policy.py ] || [ ! -s tests/agent-policy/test_policy.py ]; then
+            echo "Agent policy or tests missing on the trusted revision."
+            exit 1
+          fi
+          git rev-parse HEAD
+      - name: Run policy unit tests
+        run: python3 -I -B -m unittest discover -s tests/agent-policy
+      - name: Check reservations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/agent-policy/policy.py
