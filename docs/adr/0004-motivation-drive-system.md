@@ -1,7 +1,9 @@
 # 0004 · 목표를 추천하고 거두는 근거
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [인지 커널 PR #6](https://github.com/mixedsider/hormia-os/pull/6)에서 남긴 동기 판단 문제를 [첫 검증 계획](../validation.md)에 적용한다. [검토 PR #7](https://github.com/mixedsider/hormia-os/pull/7)에 승인·기각 근거가 남으면 이 기록과 색인에 반영한다.
+- 상태: 승인 (`APPROVED`) · Phase 1 한정 · 무권한 합성 대역에서 다음 범위만 채택한다. 그 밖의 범위는 미승인이다.
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: 합성 동인·평가 창과 목적별 총예산. 재전달·신선도·선예약 경계를 합성 입력과 가상 시계로 대조. 운영 수치 확정은 제외.
+- 최초 제안일 및 근거: 2026-12-28. [인지 커널 PR #6](https://github.com/mixedsider/hormia-os/pull/6)에서 남긴 동기 판단 문제를 [첫 검증 계획](../validation.md)에 적용한다. [제안 PR #7](https://github.com/mixedsider/hormia-os/pull/7)
 - 선행 [ADR-0001](0001-development-stack.md) · [ADR-0002](0002-runtime-boundaries.md) · [ADR-0003](0003-cognitive-kernel.md)을 구체화하며 대체하거나 상태를 바꾸지 않는다. 후속 ADR은 없다.
 - 관련 문서: [동기와 동인](../architecture/motivation-drive-system.md) · [동인 시험표](../architecture/drive-scenarios.md) · [의사결정 절차](../../GOVERNANCE.md)
 
@@ -40,9 +42,9 @@ D01·D09는 [실행 계약](../architecture/runtime.md)에 따라 복사·제거
 
 기각하면 기존 인지 규칙을 유지한다. 문서 철회는 별도 PR로 색인과 상세 문서를 함께 되돌린다. 승인 후 대체는 [후속 ADR](README.md)에 이전 절차를 적고 두 기록을 연결한다.
 
-## 독립 검토 안건
+## 검토 근거와 결정
 
-- **근거** PR [#7](https://github.com/mixedsider/hormia-os/pull/7)에서 동인별 근거와 재검토 절차를 제안했다. 독립된 사람의 채택·기각 기록은 없다.
+- **근거** PR [#7](https://github.com/mixedsider/hormia-os/pull/7)에서 동인별 근거와 재검토 절차를 제안했다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
 - **질문** 재전달이 지지 수와 유효 시간을 늘리지 못하게 하고, 일반·긴급 평가를 목적 총예산 안에서 분리할까?
-- **권고** Phase 1 무권한 합성 대역 한정 채택. [D03·D13](../architecture/drive-scenarios.md)의 재전달과 선예약 경계를 가상 시계·합성 입력으로 대조할 수 있다.
+- **결정** Phase 1 무권한 합성 대역 한정 채택. [D03·D13](../architecture/drive-scenarios.md)의 재전달과 선예약 경계를 가상 시계·합성 입력으로 대조할 수 있다.
 - **영향** 원 관찰과 수신 이력을 구분하고 추가 근거를 기다리는 지연을 비교한다.

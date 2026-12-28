@@ -1,8 +1,10 @@
 # 0002 · 사용자 공간 런타임의 책임과 권한 경계
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [개발 원칙 PR #1](https://github.com/mixedsider/hormia-os/pull/1)과 [기술 스택 PR #4](https://github.com/mixedsider/hormia-os/pull/4)를 첫 [공간 확보 사례](../validation.md)에 적용한다.
-- [검토 PR #5](https://github.com/mixedsider/hormia-os/pull/5)에 승인·기각 근거가 남으면 이 기록과 색인에 반영한다.
+- 상태: 승인 (`APPROVED`) · Phase 1 한정 · 무권한 합성 대역에서 다음 범위만 채택한다. 그 밖의 범위는 미승인이다.
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: 단일 프로세스의 무부작용 포트 대역, AI 제안과 집행 책임 분리. 집행권 없이 경계를 대조. 실제 집행·OS 격리·영속 원장은 제외.
+- 최초 제안일 및 근거: 2026-12-28. [개발 원칙 PR #1](https://github.com/mixedsider/hormia-os/pull/1)과 [기술 스택 PR #4](https://github.com/mixedsider/hormia-os/pull/4)를 첫 [공간 확보 사례](../validation.md)에 적용한다.
+- [제안 PR #5](https://github.com/mixedsider/hormia-os/pull/5)
 - 관련 문서: [설계 색인](../architecture.md) · [권한과 복구](../control.md) · [의사결정 절차](../../GOVERNANCE.md)
 - 선행 [ADR-0001](0001-development-stack.md)을 구체화하며 대체하거나 상태를 바꾸지 않는다. 후속 ADR은 없다.
 
@@ -41,9 +43,9 @@ Phase 1 인지 시험과 Phase 2 런타임 통합 시험은 폐기 가능한 격
 
 기각하면 현행 개념도와 원칙을 유지한다. 실험 실패 시 중지·격리하고 미완료 효과를 대조한 뒤 검증된 사본으로 복구한다. 사본이 없으면 재개하지 않는다. 문서만 철회할 때는 별도 PR로 색인과 설계를 되돌린다. 승인 후 대체할 때는 [후속 ADR](README.md)에 이전 절차를 적고 두 기록을 연결한다.
 
-## 독립 검토 안건
+## 검토 근거와 결정
 
-- **근거** PR [#5](https://github.com/mixedsider/hormia-os/pull/5)에서 제안과 집행의 책임 분리를 제안했다. 독립된 사람의 채택·기각 기록은 없다.
+- **근거** PR [#5](https://github.com/mixedsider/hormia-os/pull/5)에서 제안과 집행의 책임 분리를 제안했다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
 - **질문** 단일 프로세스는 부작용 없는 포트 대역에만 허용하고, 인지의 제안과 집행 책임을 분리할까?
-- **권고** Phase 1 무권한 합성 대역 한정 채택. [실행 계약](../architecture/runtime.md)의 제안 경계와 합성 예약·거부 응답을 서비스 없이 대조할 수 있다.
+- **결정** Phase 1 무권한 합성 대역 한정 채택. [실행 계약](../architecture/runtime.md)의 제안 경계와 합성 예약·거부 응답을 서비스 없이 대조할 수 있다.
 - **영향** 모의 집행 런타임은 Phase 2에서 따로 판단한다. 단일 프로세스의 모듈 경계는 OS 격리나 원장 내구성 증거가 아니다.

@@ -1,8 +1,10 @@
 # 0008 · 능력의 격리와 신뢰 경계
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. 합의한 사용자 방향에 따라 [ADR-0007](0007-secure-capability-acquisition.md)의 취득 과정에 [ADR-0002](0002-runtime-boundaries.md)의 실권한 전 분리 조건을 적용한다. 기존 제안을 대체하지 않으며 실권한 연동은 보류한다.
-- [검토 PR #21](https://github.com/mixedsider/hormia-os/pull/21)에 승인·기각 근거가 남으면 색인과 함께 갱신한다.
+- 상태: 제안 (`PROPOSED`) · 실연동 보류
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: 실제 OS 격리 적용 보류. 모의 차단은 실제 격리 증거가 아님. 별도 심사와 폐기용 Debian에서 OS 주체 분리·우회 방지·복구 검증 필요.
+- 최초 제안일 및 근거: 2026-12-28. 합의한 사용자 방향에 따라 [ADR-0007](0007-secure-capability-acquisition.md)의 취득 과정에 [ADR-0002](0002-runtime-boundaries.md)의 실권한 전 분리 조건을 적용한다. 기존 제안을 대체하지 않으며 실권한 연동은 보류한다.
+- [제안 PR #21](https://github.com/mixedsider/hormia-os/pull/21)
 - 관련 문서: [격리 계약](../architecture/capability-isolation.md) · [권한과 복구](../control.md)
 
 ## 문제와 제약
@@ -31,9 +33,9 @@
 
 첫 통합과 OS·빌드 체인·중개기 변경마다 [시험표](../architecture/capability-scenarios.md)로 실제 효과와 잔류 작업을 대조한다. 우회나 관찰 불능이면 해당 연동을 중지·격리한다. 검증된 비철회 구성으로만 복구하고 없으면 중지한다. 기각 시 무권한 대역 범위를 유지한다. 문서 철회는 별도 PR, 승인 뒤 변경은 [후속 ADR](README.md)로 이전 절차를 검토한다.
 
-## 독립 검토 안건
+## 검토 근거와 결정
 
-- **근거** PR [#21](https://github.com/mixedsider/hormia-os/pull/21)에서 사용자가 자율 개발 방향을 승인했다고 기록했다. 독립된 사람의 채택·기각 기록은 없다.
+- **근거** PR [#21](https://github.com/mixedsider/hormia-os/pull/21)에서 사용자가 자율 개발 방향을 승인했다고 기록했다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
 - **질문** 취득·검사·빌드·실행마다 일회성 환경을 두는 경계를 실제 OS에 적용할까?
-- **권고** 실연동 보류. [격리 계약](../architecture/capability-isolation.md)의 자식·핸들 잔류와 중개기 우회 여부는 대역으로 확인할 수 없다.
+- **결정** 실연동 보류. [격리 계약](../architecture/capability-isolation.md)의 자식·핸들 잔류와 중개기 우회 여부는 대역으로 확인할 수 없다.
 - **영향** 모의 차단과 실제 격리 시험을 분리한다. 별도 승인 후 폐기용 Debian에서 독립 검증해야 한다.

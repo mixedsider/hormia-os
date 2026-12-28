@@ -1,7 +1,9 @@
 # 0006 · 프로그램 기능의 발견과 실행권 분리
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [기능 명세 원칙](../principles/architecture.md)을 [공간 확보 사례](../validation.md)에 적용한다. [검토 PR #20](https://github.com/mixedsider/hormia-os/pull/20)에서 승인·기각 근거가 나오면 색인과 함께 갱신한다.
+- 상태: 제안 (`PROPOSED`) · 실연동 보류
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: 실제 앱·기능 연동 보류. 발견·등록과 실행권 분리의 모의 평가는 채택으로 보지 않음. 별도 심사와 실제 우회 방지·독립 효과 검증 필요.
+- 최초 제안일 및 근거: 2026-12-28. [기능 명세 원칙](../principles/architecture.md)을 [공간 확보 사례](../validation.md)에 적용한다. [제안 PR #20](https://github.com/mixedsider/hormia-os/pull/20)
 - 선행 [ADR-0001](0001-development-stack.md) · [ADR-0002](0002-runtime-boundaries.md) · [ADR-0003](0003-cognitive-kernel.md)을 구체화한다. 대체하는 결정이나 후속 ADR은 없다.
 - 관련 문서: [AI Native System Interface](../architecture/ai-native-system-interface.md) · [시험표](../architecture/interface-scenarios.md) · [의사결정 절차](../../GOVERNANCE.md)
 
@@ -38,9 +40,9 @@ Debian 사용자 공간의 Rust 내부 계약과 정적 로컬 등록표를 제�
 
 실험 철회 시 신규 개시를 차단하고 권한을 회수한다. [미결 효과](../control.md)를 대조한 뒤 검증된 이전 조합만 새로 심사한다. 없으면 비활성으로 둔다. 기각 시 기존 실행 계약을 유지한다. 문서 철회는 별도 PR로 색인과 함께 되돌리고 승인 후 대체는 이전 절차를 담은 [후속 ADR](README.md)과 상호 연결한다.
 
-## 독립 검토 안건
+## 검토 근거와 결정
 
-- **근거** PR [#20](https://github.com/mixedsider/hormia-os/pull/20)에서 기능 발견과 실행권 분리를 제안했다. 독립된 사람의 채택·기각 기록은 없다.
+- **근거** PR [#20](https://github.com/mixedsider/hormia-os/pull/20)에서 기능 발견과 실행권 분리를 제안했다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
 - **질문** 정적 등록표와 검토된 어댑터를 실제 앱에 연결할까?
-- **권고** 실연동 보류. [I03](../architecture/interface-scenarios.md)의 빌드 불일치·동명 충돌 차단과 실제 우회 방지 증거가 없다.
+- **결정** 실연동 보류. [I03](../architecture/interface-scenarios.md)의 빌드 불일치·동명 충돌 차단과 실제 우회 방지 증거가 없다.
 - **영향** 모의 목록에서는 선택과 거부만 대조한다. 실제 호출 전에는 OS 분리와 독립 효과 검증이 필요하다.

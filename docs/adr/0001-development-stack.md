@@ -1,7 +1,9 @@
 # 0001 · Hormia OS 개발 기술 스택
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28, 사용자가 선택한 아래 열 가지 기준. [검토 PR #4](https://github.com/mixedsider/hormia-os/pull/4)에 승인·기각 근거가 남으면 이 기록에 반영한다.
+- 상태: 승인 (`APPROVED`) · Phase 1 한정 · 무권한 합성 대역에서 다음 범위만 채택한다. 그 밖의 범위는 미승인이다.
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: Rust Stable·Cargo Workspace, 무권한 합성 시제품. 재현 가능한 공통 도구 기준. C/FFI·Debian 통합·배포는 제외.
+- 최초 제안일 및 근거: 2026-12-28, 사용자가 선택한 아래 열 가지 기준. [제안 PR #4](https://github.com/mixedsider/hormia-os/pull/4)
 - 관련 문서: [사용자 공간 설계](../architecture.md) · [구조와 기능 계약](../principles/architecture.md) · [개발 절차](../principles/development.md)
 - 이전·후속 ADR: 없음
 
@@ -44,9 +46,9 @@
 
 첫 통합 시점과 Stable 빌드 실패, 안전 조건 미충족 또는 사전 비용 한도 초과 시에 재검토한다. 문제가 생긴 변경은 격리하고 마지막으로 검증한 구성으로 복구한 뒤 같은 시험을 다시 수행한다. 검증된 구성이 없으면 도입을 보류한다. 제안이 기각되면 기존 개발 규칙을 유지하고, 승인 후 방향을 바꿀 때는 [후속 ADR](README.md)에 이전 방법을 남겨 승인받고 두 기록을 서로 연결한다.
 
-## 독립 검토 안건
+## 검토 근거와 결정
 
-- **근거** PR [#4](https://github.com/mixedsider/hormia-os/pull/4)에서 사용자가 기술 방향 열 가지를 확정했다고 기록했다. 독립된 사람의 채택·기각 기록은 없다.
+- **근거** PR [#4](https://github.com/mixedsider/hormia-os/pull/4)에서 사용자가 기술 방향 열 가지를 확정했다고 기록했다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
 - **질문** Rust Stable과 Cargo Workspace를 첫 비교의 공통 기준으로 삼을까?
-- **권고** Phase 1 무권한 합성 대역 한정 채택. 빌드와 시험 조건을 맞춰 의존성 비용을 비교할 수 있다.
+- **결정** Phase 1 무권한 합성 대역 한정 채택. 빌드와 시험 조건을 맞춰 의존성 비용을 비교할 수 있다.
 - **영향** [패키지 구성](../architecture/layout.md)을 검토하되 C 연동이나 Debian 배포를 전제하지 않는다.

@@ -1,7 +1,9 @@
 # 0009 · 시스템 불변 조건
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [기존 결정](README.md) 0001~0008의 소유권과 판정 기준을 [교차 시험표](../architecture/cross-subsystem-scenarios.md)에 연결한다. 기존 결정의 상태나 권한은 바꾸지 않는다.
+- 상태: 승인 (`APPROVED`) · Phase 1 한정 · 무권한 합성 대역에서 다음 범위만 채택한다. 그 밖의 범위는 미승인이다.
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: 무권한 인지 판단에 적용되는 불변 조건만. 평가 선예약·정산과 근거 상실·자연 해소 등의 합성 판정. 전체 교차 시험·실권한 검증은 제외.
+- 최초 제안일 및 근거: 2026-12-28. [기존 결정](README.md) 0001~0008의 소유권과 판정 기준을 [교차 시험표](../architecture/cross-subsystem-scenarios.md)에 연결한다. 기존 결정의 상태나 권한은 바꾸지 않는다.
 - 관련 문서: [설계 색인](../architecture.md) · [실행 계약](../architecture/runtime.md) · [의사결정 절차](../../GOVERNANCE.md)
 - 이전·후속 ADR: 대체 관계 없음
 
@@ -44,9 +46,9 @@ INV-05의 확정 기준은 복원본 밖에 둔다. 부팅·복원·이관 시 �
 
 첫 통합·실권한 부여 전, OS·빌드 체인·계약 변경이나 복원 장애·한도 초과 때 재검토한다. 기각 시 기존 계약을 유지하고 철회 시 근거를 보존한다. 대체 결정에는 각 조건의 승계 방법과 상호 링크를 남긴다.
 
-## 독립 검토 안건
+## 검토 근거와 결정
 
-- **근거** PR [#22](https://github.com/mixedsider/hormia-os/pull/22)에서 불변 조건과 교차 시험을 추가했다. PR [#23](https://github.com/mixedsider/hormia-os/pull/23)에서 계약 간 모순과 단계 경계를 바로잡았다. 독립된 사람의 채택·기각 기록은 없다.
+- **근거** PR [#22](https://github.com/mixedsider/hormia-os/pull/22)에서 불변 조건과 교차 시험을 추가했다. PR [#23](https://github.com/mixedsider/hormia-os/pull/23)에서 계약 간 모순과 단계 경계를 바로잡았다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
 - **질문** 합성 인지 전이에서 적용 가능한 검사만 공통 판정 기준으로 삼을까?
-- **권고** Phase 1 무권한 합성 대역에 적용되는 검사만 채택. [INV-12](#inv-12)와 [X20](../architecture/cross-subsystem-scenarios.md#x20)의 평가 전 예약·탈락 정산, [INV-08](#inv-08)과 [X16](../architecture/cross-subsystem-scenarios.md#x16)의 근거 상실과 자연 해소 구분을 같은 입력으로 대조할 수 있다.
+- **결정** Phase 1 무권한 합성 대역에 적용되는 검사만 채택. [INV-12](#inv-12)와 [X20](../architecture/cross-subsystem-scenarios.md#x20)의 평가 전 예약·탈락 정산, [INV-08](#inv-08)과 [X16](../architecture/cross-subsystem-scenarios.md#x16)의 근거 상실과 자연 해소 구분을 같은 입력으로 대조할 수 있다.
 - **영향** 불변 조건 전체의 채택이나 교차 시험 전체의 통과를 뜻하지 않는다. Phase 2 모의 통합과 Phase 3 실제 격리·내구성 등 후속 [통과 조건](../principles/quality.md)은 그대로 유지한다.

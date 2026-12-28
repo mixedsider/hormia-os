@@ -1,8 +1,10 @@
 # 0007 · 능력의 자율 개발과 안전한 취득
 
-- 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. 합의한 사용자 방향에 따라 반복 개발의 자유와 권한 확대의 명시적 동의를 [헌장](../principles/constitution.md)에 함께 제안한다.
-- [검토 PR #21](https://github.com/mixedsider/hormia-os/pull/21)에 승인·기각 근거가 남으면 색인과 함께 갱신한다.
+- 상태: 제안 (`PROPOSED`) · 실연동 보류
+- [결정 전달 기록](https://github.com/mixedsider/hormia-os/pull/53#issuecomment-8157377240) · 사용자의 대화상 결정을 위임받아 전달한 기록이며 GitHub 독립 리뷰 승인이 아니다.
+- 결정 범위: 외부 취득·반입 및 실행권 부여 보류. 합성 취득·철회와 실제 개발·등록·실행을 구분. 별도 심사와 반입 전 격리·철회 증거 필요.
+- 최초 제안일 및 근거: 2026-12-28. 합의한 사용자 방향에 따라 반복 개발의 자유와 권한 확대의 명시적 동의를 [헌장](../principles/constitution.md)에 함께 제안한다.
+- [제안 PR #21](https://github.com/mixedsider/hormia-os/pull/21)
 - 관련 결정: [ADR-0001](0001-development-stack.md)의 최소 의존성과 [ADR-0003](0003-cognitive-kernel.md)의 목표 판단을 유지한다. [ADR-0008](0008-capability-isolation-and-trust.md)은 집행 조건이다.
 
 ## 문제와 제약
@@ -29,9 +31,9 @@
 
 첫 통합과 위임·공급자 변경 때 [비교 시험](../architecture/capability-scenarios.md)을 반복한다. 안전 위반이면 중지하고 관련 버전을 철회한다. 개입 감소가 없거나 비용 한도를 넘으면 건별 승인 방식을 우선한다. 기각 시 현행 헌장과 목록을 유지한다. 문서는 별도 PR로 함께 되돌리고 승인 뒤 대체는 [후속 ADR](README.md)에 이전 절차와 상호 링크를 남긴다.
 
-## 독립 검토 안건
+## 검토 근거와 결정
 
-- **근거** PR [#21](https://github.com/mixedsider/hormia-os/pull/21)에서 사용자가 자율 개발 방향을 승인했다고 기록했다. 독립된 사람의 채택·기각 기록은 없다.
+- **근거** PR [#21](https://github.com/mixedsider/hormia-os/pull/21)에서 사용자가 자율 개발 방향을 승인했다고 기록했다. 당시 PR에는 독립된 사람의 채택·기각 기록이 없었다.
 - **질문** 위임 안의 자체 개발과 외부 성분 취득을 실제 공급망에 연결할까?
-- **권고** 실연동 보류. [X12](../architecture/cross-subsystem-scenarios.md#x12)의 철회와 첫 송수신 순서, 반입 전 격리를 입증하지 못했다.
+- **결정** 실연동 보류. [X12](../architecture/cross-subsystem-scenarios.md#x12)의 철회와 첫 송수신 순서, 반입 전 격리를 입증하지 못했다.
 - **영향** 모의 철회 판정으로 외부 요청·수신이나 동적 도구 등록을 허용하지 않는다.
