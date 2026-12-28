@@ -9,19 +9,23 @@
 
 ## 결정 기록 색인
 
-모든 항목은 제안 단계로 독립적인 사람의 검토를 기다린다. 구현·실권한 연동·출시 승인은 별도다.
+모든 항목은 제안 단계로 독립적인 사람의 검토를 기다린다. [기능 상태와 단계별 전환 근거](../development/feature-status.md)에서 Phase 0 전환과 구현·검증·출시 여부를 따로 확인한다.
 
-| 번호 | 제목 | 상태 |
-| --- | --- | --- |
-| 0001 | [Hormia OS 개발 기술 스택](0001-development-stack.md) | 제안 (`PROPOSED`) |
-| 0002 | [사용자 공간 런타임의 책임과 권한 경계](0002-runtime-boundaries.md) | 제안 (`PROPOSED`) |
-| 0003 | [인지 커널의 판단과 모델의 역할](0003-cognitive-kernel.md) | 제안 (`PROPOSED`) |
-| 0004 | [목표를 추천하고 거두는 근거](0004-motivation-drive-system.md) | 제안 (`PROPOSED`) |
-| 0005 | [경험의 정정과 삭제를 다음 판단에 반영하는 방법](0005-memory-architecture.md) | 제안 (`PROPOSED`) |
-| 0006 | [프로그램 기능의 발견과 실행권 분리](0006-ai-native-system-interface.md) | 제안 (`PROPOSED`) |
-| 0007 | [능력의 자율 개발과 안전한 취득](0007-secure-capability-acquisition.md) | 제안 (`PROPOSED`) |
-| 0008 | [능력의 격리와 신뢰 경계](0008-capability-isolation-and-trust.md) | 제안 (`PROPOSED`) |
-| 0009 | [시스템 불변 조건](0009-system-invariants.md) · [교차 시험표](../architecture/cross-subsystem-scenarios.md) | 제안 (`PROPOSED`) |
+아래 PR 9건은 각각 작성자와 병합자가 같고 리뷰·일반 댓글·인라인 댓글이 없다. #4 본문의 사용자 기술 방향 확정과 #21 본문의 사용자 방향 승인은 독립적인 사람의 ADR 채택 결정으로 볼 수 없다. 나머지는 설계 제안과 반례 검토 기록이다. #22에서 0009와 교차 시험을 추가했고 #23에서 계약 간 불일치와 단계 경계를 바로잡았다.
+
+한정 채택 권고는 Phase 1 무권한 합성 대역에만 적용한다. 실연동 보류 항목의 모의 시험은 채택 판단과 분리한다.
+
+| 번호 | 제목 | 상태 | 검토 권고 | 근거 PR |
+| --- | --- | --- | --- | --- |
+| 0001 | [Hormia OS 개발 기술 스택](0001-development-stack.md) | 제안 (`PROPOSED`) | Phase 1 무권한 합성 대역 한정 채택 | [#4](https://github.com/mixedsider/hormia-os/pull/4) |
+| 0002 | [사용자 공간 런타임의 책임과 권한 경계](0002-runtime-boundaries.md) | 제안 (`PROPOSED`) | Phase 1 무권한 합성 대역 한정 채택 | [#5](https://github.com/mixedsider/hormia-os/pull/5) |
+| 0003 | [인지 커널의 판단과 모델의 역할](0003-cognitive-kernel.md) | 제안 (`PROPOSED`) | Phase 1 무권한 합성 대역 한정 채택 | [#6](https://github.com/mixedsider/hormia-os/pull/6) |
+| 0004 | [목표를 추천하고 거두는 근거](0004-motivation-drive-system.md) | 제안 (`PROPOSED`) | Phase 1 무권한 합성 대역 한정 채택 | [#7](https://github.com/mixedsider/hormia-os/pull/7) |
+| 0005 | [경험의 정정과 삭제를 다음 판단에 반영하는 방법](0005-memory-architecture.md) | 제안 (`PROPOSED`) | Phase 1 무권한 합성 대역 한정 채택 | [#19](https://github.com/mixedsider/hormia-os/pull/19) |
+| 0006 | [프로그램 기능의 발견과 실행권 분리](0006-ai-native-system-interface.md) | 제안 (`PROPOSED`) | 실연동 보류 | [#20](https://github.com/mixedsider/hormia-os/pull/20) |
+| 0007 | [능력의 자율 개발과 안전한 취득](0007-secure-capability-acquisition.md) | 제안 (`PROPOSED`) | 실연동 보류 | [#21](https://github.com/mixedsider/hormia-os/pull/21) |
+| 0008 | [능력의 격리와 신뢰 경계](0008-capability-isolation-and-trust.md) | 제안 (`PROPOSED`) | 실연동 보류 | [#21](https://github.com/mixedsider/hormia-os/pull/21) |
+| 0009 | [시스템 불변 조건](0009-system-invariants.md) · [교차 시험표](../architecture/cross-subsystem-scenarios.md) | 제안 (`PROPOSED`) | Phase 1 무권한 합성 대역에 적용되는 검사만 채택 | [#22](https://github.com/mixedsider/hormia-os/pull/22) · [#23](https://github.com/mixedsider/hormia-os/pull/23) |
 
 ## 복사할 양식
 
