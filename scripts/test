@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname -- "$0")/.."
+for file in tests/harness.sh tests/run-suites.sh; do
+  if [[ ! -f $file || ! -s $file || -L $file ]]; then
+    printf 'Invalid test script: %s\n' "$file" >&2
+    exit 1
+  fi
+done
+printf 'harness self-tests\n'
+bash tests/harness.sh
+printf 'product tests\n'
+bash tests/run-suites.sh
