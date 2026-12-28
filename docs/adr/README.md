@@ -23,6 +23,7 @@
 | 0002 | [사용자 공간 런타임의 책임과 권한 경계](0002-runtime-boundaries.md) | 제안 · 독립 검토 대기 |
 | 0003 | [인지 커널의 판단과 모델의 역할](0003-cognitive-kernel.md) | 제안 · 독립 검토 대기 |
 | 0004 | [목표를 추천하고 거두는 근거](0004-motivation-drive-system.md) | 제안 · 독립 검토 대기 |
+| 0009 | [시스템 불변 조건](0009-system-invariants.md) · [교차 시험표](../architecture/cross-subsystem-scenarios.md) | 제안 · 독립 검토 대기 |
 
 ## 복사할 양식
 
