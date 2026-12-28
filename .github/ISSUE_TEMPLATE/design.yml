@@ -1,0 +1,127 @@
+name: "설계 / ADR 제안"
+description: "설계 결정 또는 ADR 제안을 등록한다."
+title: "[설계] "
+labels: ["status:backlog", "type:design"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## 설계 / ADR 이슈
+        - 취약점, exploit 입력, secret, PII, 내부 경로, 화면 캡처, 원본 로그를 공개 이슈에 **절대 포함하지 않는다.** 보안 문제는 `SECURITY.md`를 따른다.
+        - 등록 후 `#번호`가 부여되면 아래 입력값을 본문의 독립된 줄(`Branch:`, `Write-Scope:`, `Depends-On:`, `Agent:`)로 정규화한다.
+        - 설계 결정은 `docs/adr/README.md`의 절차를 따른다.
+        - 고정 라벨만 자동으로 붙는다. 분류 담당자가 area, priority 선택값을 수동으로 라벨에 반영한다.
+  - type: dropdown
+    id: area
+    attributes:
+      label: "area"
+      options:
+        - "core"
+        - "cognitive"
+        - "memory"
+        - "broker"
+        - "capability"
+        - "security"
+        - "runtime"
+        - "ci"
+        - "docs"
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: "priority"
+      options:
+        - "critical"
+        - "high"
+        - "normal"
+        - "low"
+      default: 2
+    validations:
+      required: true
+  - type: input
+    id: branch
+    attributes:
+      label: "Branch 계획"
+      description: "형식은 `<prefix>/<번호>-<slug>`이다."
+      placeholder: "docs/번호-slug"
+    validations:
+      required: true
+  - type: input
+    id: write_scope
+    attributes:
+      label: "Write-Scope"
+      description: "쉼표로 구분하고 쉼표 뒤 공백은 한 칸까지 허용한다. 정확한 파일 경로 또는 `/`로 끝나는 디렉터리만 허용하며 glob은 쓰지 않는다."
+      placeholder: "docs/adr/0010-example.md,docs/adr/README.md"
+    validations:
+      required: true
+  - type: input
+    id: depends_on
+    attributes:
+      label: "Depends-On"
+      description: "선행 이슈가 없으면 `none`, 있으면 `#번호,#번호` 형식으로 쓴다."
+      placeholder: "none"
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: "Agent"
+      description: "신규 등록 시 `unassigned`로 쓴다."
+      placeholder: "unassigned"
+    validations:
+      required: true
+  - type: textarea
+    id: problem_constraints
+    attributes:
+      label: "문제와 제약"
+      description: "해결할 문제와 지켜야 할 제약을 쓴다."
+    validations:
+      required: true
+  - type: textarea
+    id: non_goals
+    attributes:
+      label: "비목표"
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "대안"
+      description: "검토한 대안과 각각의 장단점을 쓴다."
+    validations:
+      required: true
+  - type: textarea
+    id: security_impact
+    attributes:
+      label: "보안 및 권한 영향"
+      description: "권한, 신뢰 경계, 데이터 노출에 미치는 영향을 쓴다. 취약점 세부 내용은 쓰지 않는다."
+    validations:
+      required: true
+  - type: textarea
+    id: verification_rollback
+    attributes:
+      label: "검증 및 롤백"
+    validations:
+      required: true
+  - type: input
+    id: adr_link
+    attributes:
+      label: "ADR 링크"
+      description: "관련 ADR 경로 또는 링크. 아직 없으면 `none`."
+      placeholder: "none"
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: "확인 사항"
+      options:
+        - label: "AI 검토는 보조 수단이며, 병합 전 독립된 사람의 검토와 승인이 필요함을 이해했다(`GOVERNANCE.md`)."
+          required: true
+        - label: "중복 이슈와 기존 ADR을 검색했고 동일한 항목이 없음을 확인했다."
+          required: true
+        - label: "본문에 취약점, exploit 입력, secret, PII, 내부 경로, 화면 캡처, 원본 로그가 없다."
+          required: true
+        - label: "등록 후 `#번호`로 Branch, Write-Scope, Depends-On, Agent 줄을 정규화한다."
+          required: true
