@@ -10,6 +10,9 @@
 - [디렉터리와 데이터 소유권](architecture/layout.md): 지금 있는 파일과 제안한 Cargo Workspace, 조립 지점과 금지된 참조
 - [한 주기의 실행 계약](architecture/runtime.md): 목표와 행동의 전이, 멱등 키, 중지 경합과 장애 복구
 - [공간 확보 시험표](architecture/scenarios.md): 각 전이를 어떤 관찰로 판정할 것인가?
+- [ADR-0003](adr/0003-cognitive-kernel.md): 어떤 판단을 규칙으로 처리하고 언제 모델을 쓸 것인가?
+- [인지 커널 v0.1](architecture/cognitive-kernel.md): 사람의 목적과 관찰에서 목표를 찾고 버리는 과정
+- [인지 시험표](architecture/cognitive-scenarios.md): 새 지시 없는 판단이 실제로 사람에게 도움이 되는지 확인할 증거
 
 아래 구성 요소는 책임을 설명한다. 각각을 서비스로 배포한다는 뜻이 아니다. 아직 제품 코드나 제품 시험 결과는 없다.
 
