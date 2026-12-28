@@ -13,6 +13,9 @@
 - [ADR-0003](adr/0003-cognitive-kernel.md): 어떤 판단을 규칙으로 처리하고 언제 모델을 쓸 것인가?
 - [인지 커널 v0.1](architecture/cognitive-kernel.md): 사람의 목적과 관찰에서 목표를 찾고 버리는 과정
 - [인지 시험표](architecture/cognitive-scenarios.md): 새 지시 없는 판단이 실제로 사람에게 도움이 되는지 확인할 증거
+- [ADR-0004](adr/0004-motivation-drive-system.md): 반복 경보와 필요가 지속되는 경우를 왜 구분하는가?
+- [Motivation Engine과 Drive System v0.1](architecture/motivation-drive-system.md): 현재·예측 격차에서 추천과 철회까지의 규칙
+- [동인 시험표](architecture/drive-scenarios.md): 중복·상충·만료와 반례를 재생하는 방법
 
 아래 구성 요소는 책임을 설명한다. 각각을 서비스로 배포한다는 뜻이 아니다. 아직 제품 코드나 제품 시험 결과는 없다.
 
@@ -23,6 +26,8 @@
 Python은 연구와 실험에, Bash는 빌드와 배포 자동화에 사용한다. 두 도구에 제품의 권한 판정을 맡기지 않는다. 외부 라이브러리는 표준 기능으로 충족하지 못하는 요구와 유지 비용을 확인한 뒤 필요한 만큼만 추가한다.
 
 ## AI를 주 사용자로 보는 사용자 공간
+
+[ADR-0006](adr/0006-ai-native-system-interface.md) · [AI Native System Interface v0.1](architecture/ai-native-system-interface.md) · [인터페이스 시험표](architecture/interface-scenarios.md) — 주 AI가 명령행 도움말을 읽지 않고 필요한 기능을 찾고 결과를 확인하는 방법
 
 앱이 제공하는 기능을 화면 좌표가 아니라 **입력 형식, 출력 형식, 부작용, 필요한 권한, 검증 방법**으로 탐색하게 한다. 예컨대 캐시 목록 조회와 캐시 이동을 별개 기능으로 등록한다. 이동 기능을 발견해도 실행권이 생기지 않는다. 구조화된 API가 없는 도구에는 범위가 제한된 어댑터를 검토한다.
 
@@ -40,6 +45,8 @@ Python은 연구와 실험에, Bash는 빌드와 배포 자동화에 사용한�
 - [능력 확장 시험표](architecture/capability-scenarios.md): 건별 승인보다 개입이 줄면서 중지와 복구가 유지되는가?
 
 ## 모델을 바꿔도 이어져야 하는 것
+
+[ADR-0005](adr/0005-memory-architecture.md) · [기억 아키텍처 v0.1](architecture/memory-architecture.md) · [기억 시험표](architecture/memory-scenarios.md) — 경험이 틀리거나 지워지면 다음 판단은 어떻게 달라지는가?
 
 주 AI의 정체성은 특정 모델의 가중치나 실행 중인 프로세스가 아니다. 지속 식별자에 목적, 정책 버전, 미완료 목표, 결정 근거와 검증 이력을 연결한다. 모델과 실행 환경은 교체할 수 있어야 한다. 교체 후에는 도구 호환성과 현재 권한을 다시 확인한다.
 
