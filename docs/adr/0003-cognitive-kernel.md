@@ -1,7 +1,7 @@
 # 0003 · 인지 커널의 판단과 모델의 역할
 
 - 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현·권한 부여·출시 승인이 아니다.
-- 날짜 및 결정 근거: 2026-12-28. [런타임 설계 PR #5](https://github.com/mixedsider/hormia-os/pull/5)의 공간 확보 사례에 [인지 원칙](../principles/cognitive.md)을 적용한다. 검토 PR에 승인·기각 근거가 남으면 색인과 함께 갱신한다.
+- 날짜 및 결정 근거: 2026-12-28. [런타임 설계 PR #5](https://github.com/mixedsider/hormia-os/pull/5)의 공간 확보 사례에 [인지 원칙](../principles/cognitive.md)을 적용한다. [검토 PR #6](https://github.com/mixedsider/hormia-os/pull/6)에 승인·기각 근거가 남으면 색인과 함께 갱신한다.
 - 선행 [ADR-0001](0001-development-stack.md)과 [ADR-0002](0002-runtime-boundaries.md)를 구체화한다. 두 제안을 대체하거나 상태를 바꾸지 않는다.
 - 관련 문서: [인지 커널 v0.1](../architecture/cognitive-kernel.md) · [실행 계약](../architecture/runtime.md) · [의사결정 절차](../../GOVERNANCE.md)
 
