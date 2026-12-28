@@ -1,7 +1,7 @@
 # 0005 · 경험의 정정과 삭제를 다음 판단에 반영하는 방법
 
 - 상태: 제안 (`PROPOSED`) · 독립적인 사람의 검토 대기. 구현이나 권한 부여를 승인하지 않는다.
-- 날짜 및 결정 근거: 2026-12-28. [인지 원칙](../principles/cognitive.md)을 [공간 확보 사례](../validation.md)의 반복 작업에 적용한다. 검토 PR의 승인·기각 근거는 [색인](README.md)과 함께 갱신한다.
+- 날짜 및 결정 근거: 2026-12-28. [인지 원칙](../principles/cognitive.md)을 [공간 확보 사례](../validation.md)의 반복 작업에 적용한다. [검토 PR #19](https://github.com/mixedsider/hormia-os/pull/19)의 승인·기각 근거는 [색인](README.md)과 함께 갱신한다.
 - 선행 [ADR-0001](0001-development-stack.md) · [ADR-0002](0002-runtime-boundaries.md) · [ADR-0003](0003-cognitive-kernel.md)을 구체화한다. 대체하거나 상태를 바꾸지 않는다. 후속 ADR은 없다.
 - 관련 문서: [기억 아키텍처](../architecture/memory-architecture.md) · [기억 시험표](../architecture/memory-scenarios.md) · [의사결정](../../GOVERNANCE.md)
 
