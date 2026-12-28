@@ -24,6 +24,8 @@ Python은 연구와 실험에, Bash는 빌드와 배포 자동화에 사용한�
 
 ## AI를 주 사용자로 보는 사용자 공간
 
+[ADR-0006](adr/0006-ai-native-system-interface.md) · [AI Native System Interface v0.1](architecture/ai-native-system-interface.md) · [인터페이스 시험표](architecture/interface-scenarios.md) — 주 AI가 명령행 도움말을 읽지 않고 필요한 기능을 찾고 결과를 확인하는 방법
+
 앱이 제공하는 기능을 화면 좌표가 아니라 **입력 형식, 출력 형식, 부작용, 필요한 권한, 검증 방법**으로 탐색하게 한다. 예컨대 캐시 목록 조회와 캐시 이동을 별개 기능으로 등록한다. 이동 기능을 발견해도 실행권이 생기지 않는다. 구조화된 API가 없는 도구에는 범위가 제한된 어댑터를 검토한다.
 
 | 구성 요소 | 맡길 일 |
