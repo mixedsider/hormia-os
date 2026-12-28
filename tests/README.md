@@ -8,11 +8,21 @@
 
 ## Cargo 실행 계약
 
-[ADR-0001](../docs/adr/0001-development-stack.md)에 따라 Rust Stable과 Cargo를 사용한다. rustup이 있는 환경에서 다음 순서로 CI를 재현한다. 설치는 도구 체인을 갱신하며 Cargo는 캐시와 빌드 디렉터리에 쓴다. 잠금 파일 변경이 필요하면 실패한다.
+[ADR-0001](../docs/adr/0001-development-stack.md)에 따라 Rust Stable과 Cargo를 사용한다. GitHub 호스팅 러너 `ubuntu-24.04`는 컨테이너 호스트로만 사용한다. CI의 `test` 작업은 Debian 13(Trixie) 컨테이너의 사용자 공간에서 실행한다. 첫 단계에서 `/etc/os-release`를 읽지 못하거나 `ID`가 `debian`이 아니면 작업을 중단한다.
+
+같은 환경을 재현하려면 저장소 루트에서 CI와 동일한 이미지로 Bash를 시작한다.
 
 ```bash
-rustup toolchain install stable --profile minimal --component rustfmt,clippy
+docker run --rm -it -v "$PWD:/workspace" -w /workspace \
+  docker.io/library/rust:trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f bash
+```
+
+컨테이너 안에서 다음 순서로 실행한다. 실행할 때마다 Stable 도구 체인을 갱신하므로 컴파일러 버전은 CI 로그와 대조한다. Cargo는 캐시와 빌드 디렉터리에 쓰며 잠금 파일 변경이 필요하면 실패한다.
+
+```bash
 export RUSTUP_TOOLCHAIN=stable
+rustup toolchain install stable --profile minimal --component rustfmt,clippy
+rustc --version
 cargo build --locked --workspace
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -31,4 +41,4 @@ Cargo 실패 코드는 그대로 전달한다. 성공 시 각 어댑터에서 �
 
 단위 또는 통합 디렉터리에 `<이름>.test.sh`를 추가한다. 실행기는 저장소 루트에서 각 파일을 별도 Bash 프로세스로 실행한다. 후처리가 없으면 실제 테스트 명령을 `exec`로 호출한다. 준비나 결과 검사가 있으면 `set -euo pipefail`로 오류를 전파한다. 러너가 테스트 미수집을 성공으로 처리한다면 어댑터에서 실패로 바꾼다. 필요한 도구와 설치 절차도 같은 변경에서 명시한다.
 
-어댑터는 호출자 권한으로 코드를 실행한다. 신뢰하지 않는 변경은 개인 환경에서 실행하지 않는다. CI는 GitHub 호스팅 Ubuntu에서 저장소 읽기 권한만 사용하며 외부 비밀을 전달하지 않는다.
+어댑터는 호출자 권한으로 코드를 실행한다. 신뢰하지 않는 변경은 개인 환경에서 실행하지 않는다. CI는 저장소 읽기 권한만 사용하며 외부 비밀을 전달하지 않는다.
