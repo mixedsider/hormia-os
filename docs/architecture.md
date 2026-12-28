@@ -18,6 +18,8 @@
 - [Motivation Engine과 Drive System v0.1](architecture/motivation-drive-system.md): 현재·예측 격차에서 추천과 철회까지의 규칙
 - [동인 시험표](architecture/drive-scenarios.md): 중복·상충·만료와 반례를 재생하는 방법
 
+[ADR 색인](adr/README.md)의 0001~0009는 모두 독립 검토 대기 중인 제안이다. 1단계(Phase 1)는 실제 권한이 없는 합성 대역으로 판단과 순서만 시험한다. 실제 전원 단절·내구성·OS 격리와 우회 방지는 별도 승인 후 폐기용 Debian에서 독립 검증할 항목이다. 이 설계는 구현·실행·출시를 승인하지 않는다.
+
 아래 구성 요소는 책임을 설명한다. 각각을 서비스로 배포한다는 뜻이 아니다. 아직 제품 코드나 제품 시험 결과는 없다.
 
 ## 사용자 공간의 구현 경계

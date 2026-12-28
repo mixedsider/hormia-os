@@ -20,9 +20,11 @@
 
 혼합형을 **비교 실험용으로 권고**한다. Rust 사용자 공간의 인지 커널이 후보를 심사하고 다음 판단 시점을 정한다. 교체 가능한 LLM은 제한된 후보를 제안할 뿐이다. 어느 대안에서도 권한·예산 집행과 독립 중지를 모델에 맡기지 않는다.
 
-[실행 계약](../architecture/runtime.md)과 [동기 설계](../architecture/motivation-drive-system.md)에 따라 목표가 없어도 자동 평가 전 `broker`가 `purpose_id`와 평가 ID로 예약한다. 규칙 평가도 진입 횟수와 실측 입출력·시간·비용·토큰을 정산한다. 탈락·중복·폐기에도 불명분은 유지하고 채택·통합 때 같은 기록만 연결한다. 긴급 평가도 목적 총한도를 지킨다([C14](../architecture/cognitive-scenarios.md), [D16 → D01](../architecture/drive-scenarios.md)).
+[실행 계약](../architecture/runtime.md)과 [동기 설계](../architecture/motivation-drive-system.md)에 따라 목표가 없어도 자동 평가 전 `broker`가 `purpose_id`와 평가 ID로 예약한다. 예약 전에는 미리 주어진 순위와 잔량만 본다. 관련성 등 규칙 계산은 예약 뒤에 하고 성과 키 `K`를 식별하면 같은 평가에 연결해 해당 추가 몫을 먼저 예약한다. 총량 내 긴급 몫은 일반 평가에 쓰지 않는다. 추가 예약 실패·오류·휴면과 규칙 평가도 진입 횟수와 실측 입출력·시간·비용·토큰을 정산한다. 탈락·중복·폐기에도 불명분은 유지하고 채택·통합 때 같은 기록만 연결한다. 긴급 평가도 목적 총한도를 지킨다([C14](../architecture/cognitive-scenarios.md), [D16 → D01](../architecture/drive-scenarios.md)).
 
-[기억 근거](../architecture/memory-architecture.md)를 잃은 목표는 `Held`로 두고 미결 효과를 먼저 대조한다. 부분·불명은 `Review`를 유지한다. 새 독립 증거로 실행 없는 자연 해소를 확인한 뒤에만 `Held → Active → Dropped`로 닫는다.
+관찰과 추론은 `broker`만 중개하고 형식이 정해진 포트로 어댑터가 수행한다. 중개기는 인지 구현을 역호출하거나 저장된 판정을 신뢰하지 않는다. 호출과 각 후속 효과 전에 독립 검증한 현재 여유·미반영 소비·기한·보호 사실로 필요를 재검사한다.
+
+[기억 근거](../architecture/memory-architecture.md)를 잃은 목표는 `Held`로 두고 미결 효과를 먼저 대조한다. 부분·불명은 `Review`를 유지한다. 허용된 새 독립 관찰로 무변경 자연 해소와 미결 효과 부재가 확인되면 변경 실행권 없이 한 트랜잭션에 `Held → Active → Dropped`를 기록한다. 중간 상태로 실행할 수 없다. 실제 재개에는 현 권한·예산 재심사가 필요하다. 사람의 부분 효과 조정·포기는 잔여 위험과 함께 원장에 남기고 행동을 `Cancelled`로 닫는다. 성공으로 세지 않는다.
 
 ## 영향
 
