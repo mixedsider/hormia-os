@@ -1,0 +1,134 @@
+"""Closed JSON vocabulary shared by the prompt, validator and public renderer."""
+
+import json
+import math
+
+# No provider-supplied prose is part of the public protocol.
+ISSUES = {
+    "crash": ("handle_error", "예외로 작업이 중단될 수 있습니다. 실패 경로를 처리하세요."),
+    "incorrect_result": ("validate_input", "잘못된 결과가 나올 수 있습니다. 경계 입력을 검사하세요."),
+    "data_loss": ("preserve_original", "자료가 손실될 수 있습니다. 성공을 확인할 때까지 원본을 보존하세요."),
+    "duplicate_effect": ("enforce_idempotency", "작업이 중복 실행될 수 있습니다. 멱등성을 보장하세요."),
+    "resource_limit": ("bound_work", "자원이 고갈될 수 있습니다. 처리량과 시간을 제한하세요."),
+    "contract": ("restore_contract", "기존 호출자가 실패할 수 있습니다. 기존 계약을 복구하세요."),
+    "security": ("private_review", ""),
+    "privacy": ("private_review", ""),
+}
+
+OUTCOMES = {
+    "NO_FINDINGS": ("PASS", 0, "중요 결함 없음 (PASS)"),
+    "P2_ONLY": ("PASS", 0, "중요 결함 없음 (PASS) · 참고 사항만 있습니다."),
+    "FINDINGS": ("FINDINGS", 1, "사람이 확인할 결함 후보가 있습니다."),
+    "INCOMPLETE_COVERAGE": ("PARTIAL", 2, "일부만 검토했습니다. 빠진 범위는 사람이 확인하세요."),
+    "NO_REVIEWABLE_FILES": ("PARTIAL", 2, "검토할 수 있는 변경이 없습니다."),
+    "UNSAFE_CONTEXT": ("PARTIAL", 2, "기준 문서 확인이 필요해 검토를 보류했습니다."),
+    "INPUT_TOO_LARGE": ("PARTIAL", 2, "입력 한도를 넘어 검토를 보류했습니다."),
+    "REQUEST_TOO_LARGE": ("PARTIAL", 2, "요청 한도를 넘어 검토를 보류했습니다."),
+    "DISABLED": ("SKIPPED", 3, "자동 검토가 비활성화되어 있습니다."),
+}
+ERRORS = {
+    "INVALID_ARGUMENTS", "INVALID_CONFIG", "INVALID_INPUT", "TIMEOUT", "TRANSPORT_ERROR",
+    "HTTP_ERROR", "RESPONSE_TOO_LARGE", "INVALID_RESPONSE", "INTERNAL_ERROR",
+}
+
+
+class ReviewError(Exception):
+    """Only a fixed code crosses an error boundary."""
+
+    def __init__(self, code):
+        self.code = code if code in ERRORS or code in OUTCOMES else "INTERNAL_ERROR"
+
+
+def _unique(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError
+        obj[key] = value
+    return obj
+
+
+def _finite(number):
+    value = float(number)
+    if not math.isfinite(value):
+        raise ValueError
+    return value
+
+
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def strict_json(raw, error="INVALID_RESPONSE"):
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        value = json.loads(text, object_pairs_hook=_unique, parse_float=_finite,
+                           parse_constant=_finite)
+        encode(value)  # Also reject unpaired surrogates in escaped keys and values.
+        return value
+    except (ValueError, RecursionError, OverflowError):
+        raise ReviewError(error) from None
+
+
+def fields(value, *names):
+    return isinstance(value, dict) and value.keys() == set(names)
+
+
+def validate_findings(content, head, right, limit):
+    message = strict_json(content)
+    if not (fields(message, "reviewed_sha", "findings") and message["reviewed_sha"] == head
+            and isinstance(message["findings"], list) and len(message["findings"]) <= limit):
+        raise ReviewError("INVALID_RESPONSE")
+
+    private = set()
+    public = {}
+    for item in message["findings"]:
+        if not fields(item, "severity", "category", "remediation", "path", "line"):
+            raise ReviewError("INVALID_RESPONSE")
+        path, line, category = item["path"], item["line"], item["category"]
+        if not (item["severity"] in ("P0", "P1", "P2")
+                and isinstance(category, str) and category in ISSUES
+                and item["remediation"] == ISSUES[category][0]
+                and isinstance(path, str) and path in right
+                and type(line) is int and line in right[path]):
+            raise ReviewError("INVALID_RESPONSE")
+
+        if item["remediation"] == "private_review":
+            private.add(path)
+        else:
+            key = (path, line, category)
+            if key not in public or item["severity"] < public[key]["severity"]:
+                public[key] = item
+
+    result = [item for item in public.values() if item["path"] not in private]
+    result.sort(key=lambda item: (item["severity"], item["path"], item["line"], item["category"]))
+    if private:
+        result.insert(0, {"category": "private_review"})
+    return result
+
+
+def render(code, head, total=None, reviewed=0, findings=None):
+    status, exit_code, summary = OUTCOMES.get(
+        code, ("ERROR", 4, "자동 검토에 실패했습니다. 사람이 직접 확인하세요.")
+    )
+    findings = findings or []
+    lines = [
+        "<!-- hormia-ai-review-v1 -->", "Agent: hormia-ai-review", f"Reviewed-SHA: {head}",
+        "", summary,
+    ]
+    for item in findings:
+        if item["category"] == "private_review":
+            lines.append("- 민감한 사항은 사람이 비공개로 검토하세요.")
+        else:
+            location = f"`{item['path']}:{item['line']}`"
+            priority = "P2 (참고)" if item["severity"] == "P2" else item["severity"]
+            lines.append(f"- {priority} {location} {ISSUES[item['category']][1]}")
+    lines.append("\n이 결과는 독립된 사람의 검토와 승인을 대신하지 않습니다.")
+    return exit_code, {
+        "status": status, "code": code, "reviewed_sha": head,
+        "comment": "\n".join(lines) if head else None, "findings": findings,
+        "coverage": {
+            "complete": status in ("PASS", "FINDINGS"),
+            "total_files": total, "reviewed_files": reviewed,
+        },
+    }
