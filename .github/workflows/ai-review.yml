@@ -1,0 +1,105 @@
+name: AI review
+
+on:
+  workflow_run:
+    workflows: ["AI review dispatch"]
+    types: [completed]
+
+permissions: {}
+
+env:
+  AI_REVIEW_ENABLED: ${{ vars.AI_REVIEW_ENABLED || 'false' }}
+  AI_REVIEW_MAX_FINDINGS: ${{ vars.AI_REVIEW_MAX_FINDINGS || '5' }}
+
+jobs:
+  identify:
+    if: >-
+      vars.AI_REVIEW_ENABLED == 'true' &&
+      github.repository_id == '1514833805' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == '1' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      pr: ${{ steps.identify.outputs.pr }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - id: identify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/ai-review-actions/publisher.py identify
+
+  reserve:
+    needs: identify
+    if: >-
+      github.run_attempt == '1' &&
+      needs.identify.outputs.pr != ''
+    concurrency:
+      group: hormia-ai-review-1514833805-${{ needs.identify.outputs.pr }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.reserve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - id: reserve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_PR: ${{ needs.identify.outputs.pr }}
+        run: python3 -I -B scripts/ai-review-actions/publisher.py reserve
+
+  publish:
+    needs: [identify, reserve]
+    if: >-
+      github.run_attempt == '1' &&
+      needs.identify.outputs.pr != '' &&
+      needs.reserve.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    env:
+      VERIFIED_PR: ${{ needs.identify.outputs.pr }}
+      RESERVATION_SHA: ${{ needs.reserve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Prepare public snapshot and recheck eligibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/ai-review-actions/publisher.py prepare
+      - name: Run the trusted engine once
+        env:
+          AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
+          AI_REVIEW_EFFORT: ${{ vars.AI_REVIEW_EFFORT || 'medium' }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: python3 -I -B scripts/ai-review-actions/publisher.py engine
+      - name: Verify reservation and publish final review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/ai-review-actions/publisher.py publish
