@@ -195,6 +195,31 @@ class EvidenceTests(ReviewCase):
 
 
 class FilteringTests(ReviewCase):
+    def test_exclusion_reasons_keep_unreviewable_files_out(self):
+        from review_input import review_evidence
+
+        for changes, reason in (
+            ({"status": "removed"}, "UNSUPPORTED_CHANGE"),
+            ({"path": ".github/workflows/check.yml", "patch": None}, "PATH_POLICY"),
+            ({"path": "scripts/check-docs/README.md"}, "PATH_POLICY"),
+            ({"patch": None}, "PATCH_MISSING"),
+            ({"patch": ""}, "PATCH_MISSING"),
+            ({"patch": "글" * 5500}, "PATCH_TOO_LARGE"),
+            ({"patch": "@@ -1 +1 @@\n-old\n+https://example.invalid/reference"}, "TEXT_POLICY"),
+            ({"patch": "@@ -1 +1 @@\n-password = sample\n+safe"}, "TEXT_POLICY"),
+            ({"additions": 2}, "PATCH_INVALID"),
+            ({"patch": "@@ -1 +0,0 @@\n-old", "additions": 0}, "NO_RIGHT_LINES"),
+        ):
+            with self.subTest(reason=reason):
+                data = with_file(**changes)
+                self.assertEqual(review_evidence(data["files"][0]), (set(), reason))
+                self.no_post(data, "NO_REVIEWABLE_FILES", 2)
+
+        data = assembly()
+        self.assertEqual(review_evidence(data["files"][0]), ({2}, None))
+        code, _, _ = self.invoke(data, completion([]))
+        self.assertEqual(code, 0)
+
     def test_allowlist_for_real_repository_layout(self):
         for path in ("README.md", "Cargo.toml", "docs/adr/0001-example.md", "src/cognition.rs",
                      "scripts/ai-review/review.py", "tests/ai-review/test_review.py"):
