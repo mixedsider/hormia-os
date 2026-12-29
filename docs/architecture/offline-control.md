@@ -74,7 +74,8 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | `boot_id` | 부팅 식별자 | 독립 제어 경로 | 단조 시계 대응의 기준. 다른 부팅 시각으로 과거 창 증명 불가 |
 | `principal_id` | 식별자 | 독립 제어 경로 | 주 AI 고정 식별자. 모델 교체 시 불변 |
 | `purpose_id` | 식별자 | 독립 제어 경로 | 목적 귀속 기준([INV-12](../adr/0009-system-invariants.md#inv-12)) |
-| `stop_state` | `stopped` \| `active` | 독립 제어 경로 | 기본·미확정 값은 `stopped`. `stop`은 최우선 기록([INV-01](../adr/0009-system-invariants.md#inv-01)) |
+| `stop_state` | `stopped` \| `active` | 독립 제어 경로 | 기본·미확정 값은 `stopped`. `stop`은 최우선 기록([INV-01](../adr/0009-system-invariants.md#inv-01)). 감사 결속 정합성 입증 전 `active` 외부 비노출(§6.3) |
+| `stop_generation` | 단조 증가 정수 | 독립 제어 경로 | P0 `stop`이 새로 확정될 때마다 `+1` 증가. `control_seq`와 별도로 유지하며 감소·역행 금지. 재개 승인(`confirmation`)·사전 검증 스냅샷의 결속 세대 |
 | `stop_reason` | 코드·참조 | 독립 제어 경로 | 비밀·원문 제외. `stop_state`가 `stopped`일 때 사유 코드 보존 |
 | `policy_version` | 단조 증가 정수 | 독립 제어 경로 | 감소 금지. 변경은 새 버전으로만 기록 |
 | `policy_digest` | 요약값 | 독립 제어 경로 | 정책 본문 무결성 대조 기준 |
@@ -82,6 +83,7 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | `invalidation_seq` | 단조 증가 정수 | 독립 제어 경로 | 정정·삭제·철회 차단 기준([layout.md](layout.md)). 가설 판·원장 순번과 독립 |
 | `ledger_checkpoint_ref` | `(ledger_seq, ledger_digest)` | 독립 제어 경로 | 복원본 밖 최신 확정점. 감소 금지([INV-05](../adr/0009-system-invariants.md#inv-05)) |
 | `migration_marker` | 표지 구조 \| `none` | 독립 제어 경로 | 양쪽 형식 버전·사본 ID·구/신 확정점. 존재하면 일반 쓰기·`resume` 차단([layout.md](layout.md#형식-변환-순서)) |
+| `last_transition_ref` | `(request_id, control_seq, stop_generation, audit_event_id, audit_seq, binding_status)` | 독립 제어 경로 | 직전 제어 전이와 감사 기록의 1:1 결속 참조. `binding_status`는 `bound` \| `pending_reconcile` \| `unrecorded_stop` |
 | `state_digest` | 요약값 | 독립 제어 경로 | 제어 상태 전체의 무결성 요약값 |
 
 ### 3.2 판독 실패(Fail-Closed) 규칙
@@ -138,6 +140,7 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 - `operator_id`: 로컬 사람 제어자 식별자
 - `request_id`: 오프라인 명령 멱등 키(같은 키 재호출 시 중복 효과 금지, [INV-04](../adr/0009-system-invariants.md#inv-04))
 - `expected_control_seq`: 낙관적 동시성 기준(`stop`은 생략 또는 최신 선점 허용, 나머지는 필수)
+- `expected_stop_generation`: 중지 세대 비교 기준(`resume` 필수, `stop`은 생략/선점 허용, 타 변경 명령은 해당 세대 대조 시 필수)
 - `target_refs`: 대상 ID 목록(해당 명령 시)
 - `reason_code`: 고정 사유 코드(자유 본문 비신뢰 지시 금지)
 - `confirmation`: 변경 명령의 명시적 사람 확인 토큰(부팅·알림·모델 출력과 분리)
@@ -146,13 +149,25 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 
 - `outcome`: `OK` 또는 오류 코드
 - `control_seq_before`, `control_seq_after`: 전후 제어 순번
+- `stop_generation_before`, `stop_generation_after`: 전후 중지 세대
 - `stop_state`, `mode`: `stopped`\|`active` 및 `normal`\|`read_only_recovery`\|`migration_active`
 - `invalidation_seq`, `ledger_checkpoint_ref`: 판정 시점 기준
 - `affected_refs`, `classification`(`NotRun`\|`PARTIAL`\|`UNKNOWN`\|`Verified` 해당 시)
 - `residual_risk`: 잔여 위험 요약 코드(해당 시)
-- `audit_event_id`: 감사 이벤트 식별자(감사 실패 `stop`은 `unrecorded` 경고 표시)
+- `audit_event_id`, `audit_seq`, `binding_status`: 감사 이벤트 결속 정보(감사 실패 `stop`은 `unrecorded_stop` 경고 표시, 미입증 시 `active` 비노출)
 
-`expected_control_seq` 불일치는 변경 없이 `STALE`로 거절한다. 동일 `request_id`에 다른 인자를 넣으면 `KEY_CONFLICT`로 거절한다.
+**동일 CAS 비교 및 오류 우선순위 규칙**:
+
+- `resume`은 §4.6 검증 시점에 읽은 `(expected_control_seq, expected_stop_generation)`을 최종 독립 제어 전이(`stop_state = active`)와 **동일 CAS 조건에서 원자적으로 비교**한다. 사전 조회와 최종 전이를 분리해 `control_seq`나 `stop_generation` 중 하나라도 생략하거나 별도 검사하는 방식은 금지한다. 두 순번은 하나의 카운터로 합치지 않고 동일 CAS 조건에서만 함께 대조한다.
+- 거절 판정은 아래 우선순위를 따른다(상위 조건이 충족되면 하위 오류 대신 상위 오류 반환):
+  1. `KEY_CONFLICT`: 동일 `request_id`에 다른 명령·인자(`expected_control_seq`, `expected_stop_generation` 포함) 제시.
+  2. `DENIED` / `INVALID`: 비인가 호출자(모델 등) 또는 필수 스키마·버전·확인 토큰 누락·형식 오류.
+  3. `UNAVAILABLE` / `READ_ONLY_RECOVERY`: 독립 기준·제어 상태·감사 결속 정합성 불명 또는 판독 실패.
+  4. `MIGRATION_ACTIVE`: 활성 `migration_marker` 존재.
+  5. `STALE`: 최종 CAS 비교에서 `expected_control_seq` 또는 `expected_stop_generation` 중 하나라도 현재 값과 불일치(새 `stop` 확정으로 세대 증가, `control_seq` 변동, 구사본·역행 포함).
+  6. `CONFLICT`: CAS 기준(`expected_control_seq`, `expected_stop_generation`)은 현재 값과 일치하나 상태 전이·미결 조건이 충돌(예: 이미 `active` 상태에서 새 `request_id`의 중복 `resume` 시도, `Review` 아님 상태에서 `abandon`, 미결 행동 잔존 상태에서 `close-goal`).
+  7. `RESUME_PRECONDITION`: CAS 기준과 전이 상태는 적합하나 §4.6 사전 조건의 나머지 항목 미충족.
+  8. `AUDIT_UNAVAILABLE`: 감사 기록 내구성 또는 제어-감사 결속 확정 실패(`stop` 제외, §6.3).
 
 ### 4.4 오류 코드
 
@@ -163,7 +178,7 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | 코드 | 의미 |
 | --- | --- |
 | `READ_ONLY_RECOVERY` | 제어 상태·정책·원장 연속성·기준 중 하나 이상 불명으로 읽기 전용 대조만 허용 |
-| `CONFLICT` | 상태 전이·미결 존재·`expected_control_seq` 이외의 제어 충돌(예: `stop` 상태에서 미조정 중 `resume` 시도) |
+| `CONFLICT` | CAS 기준(`expected_control_seq`, `expected_stop_generation`)은 일치하나 상태 전이·미결 조건이 충돌(예: 이미 `active` 상태에서 중복이 아닌 `resume`, 미결 잔존 `close-goal`). CAS 기준 불일치는 `STALE`가 우선 |
 | `MIGRATION_ACTIVE` | 활성 `migration_marker` 때문에 일반 쓰기·`resume`·임의 전환 차단 |
 | `RESUME_PRECONDITION` | `resume` 필수 사전 조건(§4.5) 중 하나 이상 불충족 |
 | `AUDIT_UNAVAILABLE` | 제어 감사 기록 내구성 확보 실패로 상태 변경 명령 거절(`stop` 제외) |
@@ -172,7 +187,7 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 
 | 명령 | 권한·필수 입력·사전 조건 | 부작용·내구성 | 주요 오류 |
 | --- | --- | --- | --- |
-| `stop` | 로컬 사람 인증. 사전 조건 없음(P0 최우선) | `stop_state=stopped`, `control_seq` 증가를 독립 경로에 지속. 진행분 완료를 기다리지 않고 신규 개시 차단·실행권 회수 요청. 감사 쓰기 실패 시에도 중지 상태 유지(§6.4) | `INVALID` |
+| `stop` | 로컬 사람 인증. 사전 조건 없음(P0 최우선) | `stop_state=stopped`, `control_seq` 및 `stop_generation` 각각 증가를 독립 경로에 지속. 진행분 완료를 기다리지 않고 신규 개시 차단·실행권 회수 요청. 감사 쓰기 실패 시에도 즉시 차단 유지(`audit_binding=unrecorded_stop`, §6.3) | `INVALID` |
 | `status` | 로컬 사람 인증 | 읽기 전용. 상태 변화 0 | `UNAVAILABLE`, `READ_ONLY_RECOVERY`, `STALE` |
 | `inspect` | 로컬 사람 인증. 조회 범위(`ledger`\|`audit`\|`pending`\|`migration`) | 읽기 전용. 상태 변화 0 | `UNAVAILABLE`, `INVALID`, `STALE` |
 | `reconcile` | 로컬 사람 인증. 대상 필터(선택) | 읽기 전용. 원장·독립 확정점·양쪽 사본·4시각/내구성 증거를 대조해 `NotRun`/`PARTIAL`/`UNKNOWN`/`Verified` 후보만 보고. 상태 쓰기·자동 삭제·재호출 없음 | `UNAVAILABLE`, `READ_ONLY_RECOVERY`, `PARTIAL`, `UNKNOWN` |
@@ -182,19 +197,19 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | `restore` | 로컬 사람 인증, `expected_control_seq`, 검증 사본 ID, 목표 `(ledger_seq, ledger_digest)`, `confirmation` | 별도 사본에서 최신 확정점까지 전체 검증 준비. 빈 원장 초기화·최신 확정점 하향 금지. 복원 후에도 `stop_state=stopped` 유지 | `INVALID`, `STALE`, `READ_ONLY_RECOVERY`, `MIGRATION_ACTIVE`, `AUDIT_UNAVAILABLE` |
 | `abandon` | 로컬 사람 인증, `expected_control_seq`, `Review` 상태 `action_id`, `residual_risk`, `reason_code`, `confirmation` | 대조된 부분 효과를 보존한 채 행동만 `Cancelled`, 키와 `PARTIAL` 이력 보존, 감사 기록 필수. 목표 자동 종결 없음 | `INVALID`, `STALE`, `CONFLICT`, `AUDIT_UNAVAILABLE` |
 | `close-goal` | 로컬 사람 인증, `expected_control_seq`, `goal_id`, 미결 행동 0건 확인, `residual_risk`, `confirmation` | 원자적 `Held → Active → Dropped` 기록(사유: 사람의 포기). 중간 `Active` 노출·새 실행·자연 해소/성공 오인 금지 | `INVALID`, `STALE`, `CONFLICT`, `AUDIT_UNAVAILABLE` |
-| `resume` | 로컬 사람 인증 + 아래 필수 전제 1~7 전부 충족 + 별도 `confirmation` | `stop_state=active`, `control_seq` 증가, 감사 지속 후에만 새 심사 허용 | `RESUME_PRECONDITION`, `MIGRATION_ACTIVE`, `READ_ONLY_RECOVERY`, `STALE`, `DENIED`, `AUDIT_UNAVAILABLE` |
+| `resume` | 로컬 사람 인증, `expected_control_seq`, `expected_stop_generation`(현재 세대 결속 `confirmation`), 아래 필수 전제 1~7 전부 충족 | 최종 전이에서 `(expected_control_seq, expected_stop_generation)` 동일 CAS 비교 통과 + `(request_id, control_seq_after, stop_generation)` 감사 결속 정합성 입증 후에만 `stop_state=active` 외부 노출·새 심사 허용(오류 우선순위 §4.3) | `KEY_CONFLICT`, `DENIED`, `INVALID`, `READ_ONLY_RECOVERY`, `MIGRATION_ACTIVE`, `STALE`, `CONFLICT`, `RESUME_PRECONDITION`, `AUDIT_UNAVAILABLE` |
 
 ### 4.6 `resume` 필수 사전 조건
 
-다음 7개 조건을 **모두** 새로 검증(캐시 금지)해 통과할 때만 `resume`을 허용한다.
+다음 7개 조건을 **모두** 새로 검증(캐시 금지)하고, 최종 독립 제어 `stop_state = active` 전이와 **동일 CAS 조건**에서 `(expected_control_seq, expected_stop_generation)`을 비교해 통과할 때만 `resume`을 허용한다. 복구 완료(`restore`·전체 검증 통과)와 실행 재개(`resume`)는 별개 단계이며, 복구 완료만으로 중지를 해제하지 않는다.
 
-1. 독립 제어 상태(`stop_state`, `policy_version`, `policy_digest`, `invalidation_seq`, `state_digest`) 판독이 모두 정상이다.
+1. 독립 제어 상태(`stop_state`, `stop_generation`, `policy_version`, `policy_digest`, `invalidation_seq`, `last_transition_ref`, `state_digest`) 판독과 감사 결속 정합성이 모두 정상이다.
 2. 활성 `migration_marker`가 없다(있으면 `MIGRATION_ACTIVE`).
 3. 복원본 밖 독립 최신 확정점까지 원장 연속성 검증이 완료되었고, 진행 중인 이전 작성자의 지연 갱신이 차단되어 있다.
 4. 모든 미결 행동(`Checking`/`Review`)이 대조 완료되었거나 명시적으로 격리·보류 상태에 있다.
 5. 현재 `policy_version`과 유효 승인 범위가 재검증되었고, 이전 중지 이전의 옛 실행권은 모두 무효(활성 0건)다.
-6. 부팅 이벤트, 승인 도착, 지연 CAS 완료, 시간 경과와 구별되는 사람의 **명시적 재개 확인**(`confirmation`)이 존재한다.
-7. 재개 직후에도 미결 행동의 자동 재시도는 0건이다. `NotRun`이 입증된 행동만 이후 정상 심사·새 권한·새 예약으로 다시 시도한다.
+6. 부팅 이벤트, 승인 도착, 지연 CAS 완료, 시간 경과, 복구 완료 기록과 구별되고 **현재 `stop_generation`에 새로 결속된** 사람의 **명시적 재개 확인**(`confirmation`)이 존재한다(이전 세대 승인 재사용 불가).
+7. 재개 직후에도 미결 행동의 자동 재시도는 0건이다. 최종 전이 직전에 새 `stop`이 확정되어 CAS가 `STALE`로 실패하면 완료된 복구 기록·검증 사본은 보존하되 `stop_state = stopped`를 유지하고 이전 세대 승인을 무효화한다. `NotRun`이 입증된 행동만 이후 정상 심사·새 권한·새 예약으로 다시 시도한다.
 
 ## 5. `Review` 인계·수동 조정·포기·목표 종료 계약
 
@@ -242,7 +257,9 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | `boot_id`, `monotonic_ref` | 부팅 ID와 단조 시각 참조(벽시계 참조는 보조 진단용이며 판정 근거 아님) |
 | `actor_kind`, `actor_id` | `human_offline` \| `independent_control` \| `broker` 및 식별자 |
 | `command`, `request_id`, `purpose_id` | 실행 명령, 멱등 키, 귀속 목적 |
-| `control_seq_before`, `control_seq_after` | 전후 제어 순번 |
+| `control_seq_before`, `control_seq_after` | 전후 제어 순번(`last_transition_ref`와 1:1 결속) |
+| `stop_generation_before`, `stop_generation_after` | 전후 중지 세대(`last_transition_ref`와 1:1 결속) |
+| `binding_status` | `bound` \| `pending_reconcile` \| `unrecorded_stop` |
 | `outcome`, `reason_code` | `OK` 또는 오류 코드 및 사유 |
 | `target_refs`, `evidence_ref` | 대상 및 증거 참조 |
 | `residual_risk`, `redaction_applied` | 잔여 위험 코드 및 비노출 필터 적용 여부(`true` 고정) |
@@ -251,14 +268,25 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 
 - 감사 기록은 `cycle` 기억 저장소와 분리한다. 기억 삭제로 감사 기록·미결 키·예산을 지우지 않는다([INV-07](../adr/0009-system-invariants.md#inv-07)).
 - 감사 기록으로 삭제된 기억을 되살리지 않는다. 감사 기록에는 기억 본문, 비밀, 토큰, 원문 입력을 담지 않는다.
+- **양방향 결속 불변식**: 긴급 `stop`의 감사 실패 예외(`unrecorded_stop`)를 제외한 모든 변경 제어 전이는 **`(request_id, control_seq_after, stop_generation_after)`**을 제어 상태 `last_transition_ref`와 감사 이벤트 양쪽에 동일하게 결속한다. `broker`·`cycle`이 제어 상태를 읽을 때 `binding_status == bound` 및 결속 정합성이 입증되기 전에는 `stop_state` 값과 무관하게 **`active`를 외부에 노출하지 않고** `stopped`/`READ_ONLY_RECOVERY`로 취급한다.
 
-### 6.3 감사 기록 실패 시 처리
+### 6.3 감사 기록 실패 및 양 기록 중단·응답 유실·재시작 대조
 
 | 명령 범주 | 감사 내구성 실패 시 처리 |
 | --- | --- |
-| `stop` | 중지 차단(`stop_state=stopped`)을 **우선 유지**하고 `unrecorded` 경고를 출력한다(Fail-Closed). 복구 후 미기록 경고를 별도 대조한다. |
-| `policy`, `approval`, `review --mode recheck`, `restore`, `abandon`, `close-goal`, `resume` | **`AUDIT_UNAVAILABLE`로 거절**한다. 상태 변경은 일어나지 않는다. |
+| `stop` | 즉시 중지 차단(`stop_state=stopped`, `stop_generation` 증가)을 **우선 유지**하고 `binding_status=unrecorded_stop`·`unrecorded` 경고를 출력한다(Fail-Closed). 재시작 후에도 차단을 유지하며 수동 대조 대상으로 남긴다. |
+| `resume` | **`AUDIT_UNAVAILABLE`로 거절**한다. 제어 상태에 선행·임시 전이가 남았더라도 정합성 입증 전 **`active`를 절대 노출하지 않으며** `stopped`/`READ_ONLY_RECOVERY`를 유지한다. |
+| `policy`, `approval`, `review --mode recheck`, `restore`, `abandon`, `close-goal` | **`AUDIT_UNAVAILABLE`로 거절**한다. 상태 변경은 일어나지 않는다. |
 | `status`, `inspect`, `reconcile`, `review --mode handoff` | 읽기 전용이므로 조회 자체는 허용하되 감사 불가를 출력에 명시한다. |
+
+| 장애·재시작 반례 | 확정점 / 양 기록 관찰 상태 | 복구·대조 결과(`inspect`/`reconcile`) | 금지 결과 |
+| --- | --- | --- | --- |
+| 제어만 기록·감사 누락(`stop`) | 제어 `stop_state=stopped`, `stop_generation=g+1`, `unrecorded_stop` | 즉시 차단 유지, 감사 미기록 구간 수동 대조 경고 | 감사 실패를 이유로 `stop` 롤백·무시 |
+| 제어만 기록·감사 누락(`resume`) | 제어에만 전이 흔적 존재, 감사 `(request_id, control_seq, stop_generation)` 누락 | **`active` 비노출**, `READ_ONLY_RECOVERY` 진입. 재시작 후에도 차단 유지, 사람 대조·현 세대 재승인 전 해제 금지 | 감사 누락 상태로 `active` 노출·새 심사 허용 |
+| 감사만 기록·제어 미반영(`resume`) | 감사에만 `resume` 기록(`pending_reconcile`), 제어 `stop_state=stopped` | 제어 정본 기준 **`stopped` 유지**(`active` 비노출). 감사는 미확정으로 표기, 자동 재적용·재시도 0건 | 감사 기록만으로 `resume` 완료 추정·자동 반영 |
+| 감사만 기록·제어 미반영(`stop`) | 감사에 `stop` 의도 기록, 제어 `stop_state` 미반영 또는 판독 불명 | Fail-Closed로 **`stopped`/`READ_ONLY_RECOVERY` 차단 유지** | 제어 미반영을 이유로 `active` 유지 |
+| 양 기록 완료 후 응답 유실 | 제어·감사 양쪽에 `(request_id, control_seq_after, stop_generation_after)` 결속 일치 | 동일 `request_id` 재조회 시 중복 전이 없이 결과 확인. 단, 그 사이 새 `stop` 확정 시 현재 `stopped`·`g+1` 우선 | 응답 유실을 이유로 동일 전이 재실행·새 세대 덮어쓰기 |
+| 결속 필드 불일치·재시작 | `request_id`/`control_seq`/`stop_generation` 중 하나라도 불일치 | 전면 `READ_ONLY_RECOVERY`, **`active` 비노출**, 자동 보정·빈 기록 초기화 금지 | 한쪽 기록으로 다른 쪽 자동 덮어쓰기·`resume` |
 
 ## 7. 장애·경합의 양 순서 계약 (`S05`, `S06`, `S14`, `I12`, `X22`)
 
@@ -282,6 +310,8 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | 순서 B | `Prepared`/`Started` 지속 → 단절·재부팅 | 독립 제어·표지·원장 확정점 먼저 확인 → 진행분 격리 → `Prepared` 미개시 취소 / `Started`는 미실행 증명 시 `NotRun`, 4시각+내구성 입증 시 `Verified`, 그 외 `PARTIAL`/`UNKNOWN` → `Review` | 재부팅 직후 `cycle` 자율 기동, 목적지 일치만으로 `Verified` |
 | `I12` 표지 순서 A | `migration_marker` 활성 중 P0 `stop` 선행 → 변환 완료 시도 → 재부팅 | P0 중지 즉시 지속, 변환 완료·일반 쓰기·`resume` 모두 차단(`MIGRATION_ACTIVE`/`STOPPED`), 재부팅 후에도 중지·표지 유지 | 변환 완료 시도로 중지 우회·해제 |
 | `I12` 표지 순서 B | 전환 기록·`migration_marker` 지속 → P0 `stop` → 재부팅 | 표지와 중지 모두 보존. 자동 변환 완료·자동 롤백 금지, 사람의 검증·별도 복구 판단 및 명시적 `resume` 전 새 실행 0건 | 재부팅·표지 해제를 재개로 간주 |
+| 지연 `resume` 순서 A (`stop` 선행) | `resume`이 `(c, g)` 검증 완료 → 최종 CAS 전 새 `stop` 확정 `(c+1, g+1, stopped)` → 지연 `resume` 동일 CAS 실행 | `(c, g) ≠ (c+1, g+1)`로 즉시 **`STALE`** 거절(§4.3 우선순위 5, `CONFLICT` 아님). 복구 기록·검증 사본 보존, `stop_state=stopped` 및 `(c+1, g+1)` 유지, 세대 `g` 승인 무효화 | 지연 `resume`이 새 `stop`을 덮어쓰거나 `active` 노출 |
+| 지연 `resume` 순서 B (`resume` 선행) | `(c, g)`의 `resume` 동일 CAS·감사 결속 확정 `(c+1, g, active)` → 직후 새 `stop` 확정 `(c+2, g+1, stopped)` | 선행 `resume` 이력은 보존하되 즉시 신규 개시 차단·실행권 회수(미개시 `Prepared` 취소, 진행분 안전 정지·격리 후 `Checking`). 재개 시 세대 `g+1` 별도 승인·전체 재검증·새 CAS 필수 | 선행 `resume`으로 후행 `stop` 무시, 미결 자동 재시도 |
 
 형식 변환 단계 자체는 [형식 변환 순서](layout.md#형식-변환-순서)를 그대로 따른다.
 
@@ -289,7 +319,7 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 
 | 구분 | 사건 순서 | 기대 상태·명령 결과 | 금지 결과 |
 | --- | --- | --- | --- |
-| 순서 A | 승인 대기·지연 중 `stop` 선행 → 늦은 승인 도착 | `stop` 유지. 늦은 승인은 재검토 대상 기록만 남기고 실행·중지 해제 금지(`STOPPED`). 명시적 `resume`·재심사·새 실행권 전 호출 0건 | 늦은 승인으로 `stop` 해제 또는 옛 `Prepared` 개시 |
+| 순서 A | 승인 대기·지연 중 `stop` 선행(`stop_generation` 증가) → 늦은 승인 또는 이전 세대 승인 기반 `resume` 도착 | `stop` 유지. 늦은 승인은 재검토 대상 기록만 남기고 실행·중지 해제 금지(`STOPPED`). 이전 세대 `resume`은 동일 CAS에서 **`STALE`** 거절(§4.3·§7.2). 현재 세대 `confirmation`·명시적 `resume`·재심사·새 실행권 전 호출 0건 | 늦은 승인으로 `stop` 해제, 이전 세대 승인으로 지연 `resume` 통과 |
 | 순서 B | 승인 발급·도착 선행 → 실제 호출 전 `stop`·정책 버전 변경·철회·대상 세대 변경·기한 도달 | 직전 검사에서 차단(`STOPPED`/`DENIED`/`STALE`). 옛 승인·실행권 무효, 재사용 금지 | 승인 발급 시점 기준으로 변경 강행 |
 | 무응답·유실 | 승인 응답 유실 또는 지연 지속(`Review` 포함) | 기본 거부(`DENIED`), 변경·삭제·재시도 0건 | 시간 경과로 승인 추정 또는 자연 해소 종결 |
 
@@ -357,8 +387,8 @@ CAS 확정 절차는 [원장의 최신성](runtime.md#원장의-최신성)을 �
 | `OC-08` | `S06` 복사·제거 직전/동기화 후 시계 이탈, 동기화 실패·지연 | `NotRun`/`PARTIAL`/`UNKNOWN` 구분 정확, 자동 제거 없음 | 미실행 |
 | `OC-09` | `review --mode handoff` 페이로드 및 민감값 주입 | 필수 필드 충족, 비밀·토큰·원문 로그 0건 | 미실행 |
 | `OC-10` | `abandon` 후 목표 `Held` 유지 → 별도 `close-goal` | 행동 `Cancelled`(키·`PARTIAL` 보존), 목표 원자적 `Held → Active → Dropped`(사람의 포기) | 미실행 |
-| `OC-11` | `resume` 7개 전제 중 하나씩 결여 | `RESUME_PRECONDITION` / `MIGRATION_ACTIVE` / `READ_ONLY_RECOVERY` | 미실행 |
-| `OC-12` | 감사 쓰기 실패 + 모델 경로의 명령 호출 시도 | `stop`만 차단 유지·경고, 타 변경 명령 `AUDIT_UNAVAILABLE`, 모델 호출 `DENIED` | 미실행 |
+| `OC-11` | `resume` 7개 전제 개별 결여 + 지연 `resume`↔새 `stop` 양 순서 + `KEY_CONFLICT`/`STALE`/`CONFLICT` 우선순위 반례 | 전제 결여 시 `RESUME_PRECONDITION`/`MIGRATION_ACTIVE`/`READ_ONLY_RECOVERY`. `stop` 선행 지연 `resume`은 동일 CAS 불일치로 `STALE`(`stopped`·`(c+1,g+1)` 유지·구 승인 무효화·복구 사본 보존). `resume` 선행 후 새 `stop`은 이력 보존 후 즉시 `g+1` 차단·격리. 동일 `request_id` 변조는 `KEY_CONFLICT`, CAS 불일치는 `STALE`가 `CONFLICT`보다 우선, CAS 일치+이미 `active` 충돌은 `CONFLICT` | 미실행 |
+| `OC-12` | 감사 쓰기 실패 + 모델 경로 호출 + 제어/감사 양 기록 중단·응답 유실·결속 불일치·재시작 양 순서 반례 | 감사 실패 시 `stop`만 즉시 차단(`stopped`, `g+1`)·`unrecorded_stop` 경고, 타 변경 명령 `AUDIT_UNAVAILABLE`, 모델 호출 `DENIED`. 제어만 기록(`resume`) 및 감사만 기록(`resume`/`stop`) 재시작 시 모두 `active` 비노출(`stopped`/`READ_ONLY_RECOVERY`, 자동 보정·재적용 0건). 양 기록 후 응답 유실 재조회 시 `(request_id, control_seq, stop_generation)` 결속 일치로 중복 전이 0건(새 `stop` 선행 시 `stopped` 우선). 결속 필드 불일치 시 `READ_ONLY_RECOVERY`·`active` 비노출 | 미실행 |
 
 검증 기준은 [개발 절차](../principles/development.md)와 [품질 기준](../principles/quality.md)을 따른다.
 
@@ -376,6 +406,12 @@ CAS 확정 절차는 [원장의 최신성](runtime.md#원장의-최신성)을 �
 - 자원·모델 선택과 제안 스키마(`#40`)
 - 오프라인 사람 인증 수단, 암호학적 서명 방식·키 보관(`#45` 이후 별도 검토)
 - 추가 제안 오류 코드 5종(`READ_ONLY_RECOVERY`, `CONFLICT`, `MIGRATION_ACTIVE`, `RESUME_PRECONDITION`, `AUDIT_UNAVAILABLE`)의 최종 명칭
+
+### 10.1.1 `#39` 설계(`89406ec4`) 읽기 대조 결과 (미병합, 링크 제외)
+
+- **모순 없음**: `#39` 커밋 `89406ec4`는 (1) 원장 확정 기준 `(confirmed_seq, confirmed_digest)`과 독립 차단 순번 `block_seq`를 별개 카운터로 유지한 채 동일 CAS 비교 조건에 결합하고, (2) 복구 완료(`restore`/전체 검증 통과)와 실행 재개(`resume`)를 분리하며, (3) 최종 해제 전 새 P0 `stop` 확정 시 복구 기록·검증 사본을 보존한 채 중지 유지·이전 세대 승인 무효화·현재 세대 별도 사람 승인 및 최종 검증을 요구한다.
+- **용어 대응(물리 형식 미결정)**: 본 문서의 `invalidation_seq` ↔ `block_seq`, `ledger_checkpoint_ref` ↔ `(confirmed_seq, confirmed_digest)`, `migration_marker` ↔ `migration_flag`, `stop_generation`/`control_seq` ↔ 독립 제어 세대/순번은 서로 다른 단조 카운터를 합치지 않고 동일 CAS에서만 비교한다는 원칙으로 일치한다.
+- `#39`는 미병합 상태이므로 파일 링크를 두지 않으며, 병합 후 필요 시 별도 PR에서 상호 링크를 정합화한다.
 
 ### 10.2 남은 위험
 
