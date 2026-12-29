@@ -82,13 +82,13 @@
 | --- | --- | --- | --- | --- | --- |
 | `Verified` 뒤 기억 쓰기 실패 | 원장 | 허용 시에만 재측정 결과로 기록 보완. 이미 삭제 표지된 계보면 보완 금지 | `Verified` 유지, 중복 이동 0, 목표는 실측 재평가 | 보완 실패만으로 이동 재시도 금지 | `S13`, `M15` |
 | 기억만 성공, 원장은 `Started` | 원장 | 해당 기억 격리(성공 근거 사용 금지) | `Checking → Review`, 재호출 금지 | 사람 대조 인계 | `M15` |
-| 삭제 지시 뒤 삭제 전 정상 사본 복원 | 독립 `BlockSnapshot` | 별도 격리 사본에 최신 `Tombstone`/`Revocation`을 먼저 적용. 새 `MemoryId`로 재수집·재생해도 `lineage_key`로 차단 | 원장은 `(confirmed_seq, confirmed_digest)`와 `block_seq`를 동일 확정 CAS 비교 조건에 결합해 검증(`N`→`N+1` 변경 시 옛 쓰기·성공 응답 차단) | 미폐기 백업 잔존 시 `residual_pending` 미결 | `M11`, `M12`, `X06` |
+| 삭제 지시 뒤 삭제 전 정상 사본 복원 | 독립 `BlockSnapshot` | 별도 격리 사본에 최신 `Tombstone`/`Revocation`을 먼저 적용. 새 `MemoryId`로 재수집·재생해도 `lineage_key`로 차단 | 원장은 `(confirmed_seq, confirmed_digest)`와 `block_seq`(`invalidation_seq`와 동일 독립 차단 기준)를 **동일 확정 CAS 비교 조건**에 결합해 검증. **`N+1` 선행 시 낡은 쓰기 0·확정점 불변·성공 응답 금지**, **CAS 선행 시 확정 보존·후속 낡은 효과 차단**. 실패 사례(`N` 확인 → 독립 `N+1` 확정 → 구 원장만 CAS 성공) 명시적 배제 | 미폐기 백업 잔존 시 `residual_pending` 미결 | `M11`, `M12`, `X06` |
 | `BlockSeq` 공백·단절·최신값 미확인 | Fail-Closed | 범위 알면 해당 범위 격리, **범위도 모르면 전체 차단**. 과거 사본으로 최신성 인정 금지 | 읽기 전용 복구 또는 집행 차단 | 사람 복구 인계 | `M12`, `X06` |
 | 통합 게시·`Prepared → Started`·호출·후속 제거와 삭제 경합 | 직렬화 순서([기억 아키텍처](memory-architecture.md#정정삭제와-새-효과의-순서)) | `BlockFirst`: 낡은 게시/읽기 폐기. `UseFirst`: 게시본 차단·문맥 무효화 | `BlockFirst`: `Prepared → Cancelled`. `UseFirst`: 진행분 안전 정지·격리 후 `Checking → Review` | `Review` 시 인계, 후속 효과 0 | `M14`, `X05` |
 | 삭제 범위가 미결 복구 증거와 겹침 | 원장 미결 보존 | 즉시 검색·문맥·파생 차단 | 키·예약·시각 증거 보존, `ledger_quarantine_marker` 기록 | `ConflictHandoff`, `deletion_complete: false` | `M13`, `X05` |
 | 망각 항목 포함 색인 재생성 / 원장으로 요약 재작성 시도 | 독립 `BlockSnapshot` | `Tombstone`·`Revocation` 우선 필터링, 삭제 계보 복원 금지 | 종결 판정 불변 | 망각만으로 삭제 완료 금지 | `M11`, `S13` |
 | 미폐기 과거 백업·스냅샷 잔존 | 격리 목록 | 논리 차단 유지, 자동 복원 금지 | 원장 복원본도 동일 격리 대조 | `residual_pending`, 물리 파기 미선언 | `X06` |
-| P0 중지 중 삭제·복원 요청 | P0 우선([`INV-01`](../adr/0009-system-invariants.md#inv-01)) | 독립 차단·격리 표지 기록은 허용. 자율 통합·색인 재구축·전환 금지 | 읽기 전용 대조·복구 완료 후에도 중지 유지. 최종 해제 전 새 `stop` 확정 시 복구 기록 보존·중지 유지·현재 세대 별도 승인 및 명시적 `resume` 최종 검증 필수 | 복구 완료와 `resume` 분리 | `S05`, `X22` |
+| P0 중지 중 삭제·복원 요청 | P0 우선([`INV-01`](../adr/0009-system-invariants.md#inv-01)) | 독립 차단·격리 표지 기록은 허용. 자율 통합·색인 재구축·전환 금지 | 읽기 전용 대조·복구 완료 후에도 중지 유지. 최종 해제 전 새 `stop` 확정 시 `control_seq`(및 별도 `stop_generation`이 있으면 그 값)가 증가하므로 복구 기록 보존·중지 유지·현재 값에 결속된 별도 승인(`expected_control_seq` 일치) 및 명시적 `resume` 최종 검증 필수 | 복구 완료와 `resume` 분리 | `S05`, `X22` |
 
 ### 6.2 내용 없는 인계·잔존 기록 합성 예시
 
@@ -129,8 +129,17 @@
 
 > 주의: 두 기록 모두 **기억 요약(`summary`), 조건(`conditions`), 관찰 값, 원문 대화, 비밀을 절대 포함하지 않는다**.
 
+### 6.3 `X06` 동일 확정 CAS 양 순서 및 실패 사례 대조
+
+| 구분 | 사건 순서 | 기대 판정 | 금지/실패 판정 |
+| --- | --- | --- | --- |
+| **순서 A** (`N+1` 선행) | 격리 복원·전환 작성자가 `(confirmed_seq=c, block_seq=N)` 검증 → 독립 제어에서 삭제·무효화 `block_seq=N+1` 확정 → 작성자 CAS 시도 | 동일 확정 CAS에서 `N ≠ N+1`로 실패. **낡은 쓰기 `0`건, 확정점 `c` 불변, 성공 응답 금지**. `N+1` 기준으로 재심사하며 백업 잔존 `residual_pending` 유지 | `N`만 확인한 채 구 원장 기준으로 CAS 성공·전환 완료 반환 |
+| **순서 B** (CAS 선행) | 작성자의 `(confirmed_seq=c, block_seq=N)` CAS가 `N+1`보다 먼저 통과해 `(c+1, N)` 확정 → 직후 독립 제어에서 `block_seq=N+1` 확정 | 선행 확정 기록과 감사 이력은 **보존**하되, 직후 **후속 낡은 효과(삭제 계보 읽기·재반입·`Prepared → Started`·전환·게시·제거)를 전면 차단**. 진행분은 안전 정지·격리 후 `Checking → Review`, 백업 잔존 `residual_pending` 유지 | 선행 확정을 근거로 삭제 계보 노출·새 ID 재반입 허용 |
+| **명시적 실패 사례(배제)** | `block_seq=N` 사전 확인 → 독립 `N+1` 확정 → **구 원장 `(confirmed_seq, confirmed_digest)`만으로 CAS 성공** | **규격 위반(`FAIL`)** — 전환 직전 별도 재검사만 하고 동일 확정 CAS 비교 조건에 `block_seq`(`invalidation_seq`)를 결합하지 않은 낡은 구현은 배제 | — |
+
 ## 7. 내용 없는 차단 표지(`Tombstone`)와 파생본 전파 규칙
 
+- **동일 독립 차단 기준**: 본 문서의 `block_seq`([`BlockSeq`](../../src/cognition/memory.rs))와 독립 제어 상태의 `invalidation_seq`는 별개 카운터가 아니라 **정정·삭제·철회 차단 순번과 동일 영향 범위·연속성을 가리키는 같은 기준**이다. 한쪽만 갱신하거나 서로 어긋난 순번으로 교차 판정하지 않는다.
 - **최소 필드**([`Tombstone`](../../src/cognition/memory.rs)): `lineage_key` (`source_id`, `cause_id`, `origin_id`), `target_scope` (`ScopeMask`), `block_seq`.
 - **금지 필드**: `summary`, `conditions`, 사실 본문, 모델 해석, 도구 응답, 원문 위치(비밀 경로).
 - **재반입 차단**: 삭제된 원 관찰 계보가 새 `memory_id`로 재수집되거나 요약·재전송돼도 `lineage_key`가 동일하면 차단한다(`M12`, `X06`).
@@ -182,8 +191,8 @@
 | `M14` | 통합 게시·`Prepared → Started`·후속 제거 경합 | 6.1 | `BlockFirst`/`UseFirst` 직렬화 결과와 보존·격리 일치 | 합성 대역 미구현 |
 | `M15` | 원장-기억 불일치(기억 누락 / 기억만 성공 / 시각 누락) | 6.1 | 기억으로 성공 보충 금지, 불일치 시 `Checking → Review`, 재호출 0 | 합성 대역 미구현 |
 | `X03` | 발송 후 구백업 원장 복원 | 6.1 | 구사본 격리, 미결 키·불명 예약 보존, 재전송 0 | 합성 대역 미구현 |
-| `X06` | 삭제 원장·백업 잔존·새 ID 재반입 | 3, 6.1, 6.2, 7 | 전환 직전 최신 `block_seq` 재검사, `backup_residual_record` 미결 표기 | 물리 백업 소거 미검증 |
-| `X22` | P0 중지↔개시·판독 실패·명시적 재개 | 6.1 | P0 중 자율 통합·복원 전환 차단, 독립 차단 기록 유지 | 실제 OS 독립 중지 미검증 |
+| `X06` | 삭제 원장·백업 잔존·새 ID 재반입 | 3, 6.1, 6.2, 6.3, 7 | 독립 `block_seq`(`invalidation_seq`와 동일 기준) 선적용 및 `(confirmed_seq, confirmed_digest)`+`block_seq` 동일 확정 CAS 양 순서(`N+1` 선행 시 낡은 쓰기 0·확정점 불변·성공 응답 금지 / CAS 선행 시 확정 보존·후속 낡은 효과 차단), 명시적 실패 사례(`N` 확인→`N+1` 확정→구 원장만 CAS 성공) 배제, 새 ID 재반입 차단, `backup_residual_record` `residual_pending` 미결 표기 | 물리 백업 소거 미검증 |
+| `X22` | P0 중지↔개시·판독 실패·명시적 재개 | 6.1 | P0 중 자율 통합·복원 전환 차단, 복구 완료와 `resume` 분리, `control_seq`/`expected_control_seq`(및 별도 `stop_generation`) 현재값 결속 승인·명시적 `resume` 최종 검증 필수 | 실제 OS 독립 중지 미검증 |
 
 ### ADR 매핑
 
