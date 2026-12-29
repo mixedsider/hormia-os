@@ -229,9 +229,12 @@ class Pipeline(unittest.TestCase):
     def child(self, cmd, *, input, env, timeout, **options):
         self.engines.append((cmd, json.loads(input), env, timeout, options))
         argv = cmd[cmd.index("--input"):]
-        with patch.object(review, "post", side_effect=self.model):
-            code, result = review.run(argv, env, io.BytesIO(input))
-        raw = json.dumps(self.reply(result)).encode() + b"\n"
+        if "--diagnostic" in cmd:
+            argv = cmd[cmd.index("--diagnostic"):]
+        output = io.StringIO()
+        with patch.object(review, "post", side_effect=self.model), redirect_stdout(output):
+            code = review.main(argv, env, io.BytesIO(input))
+        raw = json.dumps(self.reply(json.loads(output.getvalue()))).encode() + b"\n"
         return subprocess.CompletedProcess(cmd, code, stdout=raw, stderr=b"")
 
     def stage(self, stage):

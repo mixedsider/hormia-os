@@ -17,7 +17,8 @@ sys.path[:0] = [str(HERE), str(ENGINE), str(HERE.parent / "agent-policy")]
 from github_api import GitHub, number, require, sha
 from reservation import confirm, reserve
 from review_input import assemble
-from review_protocol import encode, render, strict_json, validate_findings
+from review_protocol import (DIAGNOSTIC_CODES, HTTP_STATUSES, ReviewError, encode, render,
+                             strict_json, validate_findings)
 from snapshot import build
 from source import LABEL, MARKER, bot, context, verify
 
@@ -64,25 +65,56 @@ def checked_result(status, result, data, limit):
     return expected["comment"]
 
 
+def failure_label(result):
+    if type(result) is not dict:
+        return "PROCESS_ERROR"
+    code = result.get("code")
+    if type(code) is not str or code not in DIAGNOSTIC_CODES:
+        return "PROCESS_ERROR"
+    if result.keys() == {"code"}:
+        return code
+    status = result.get("http_status")
+    if (code == "HTTP_ERROR" and result.keys() == {"code", "http_status"}
+            and type(status) is int and status in HTTP_STATUSES):
+        return f"HTTP_ERROR:{status}"
+    return "PROCESS_ERROR"
+
+
 def run_engine(env, limit, key):
-    require(key is not None and not {"GH_TOKEN", "GITHUB_TOKEN", "OPENROUTER_API_KEY"}.intersection(env))
-    raw = local(env, "input").read_bytes()
-    data = strict_json(raw)
-    head = sha(data["head_sha"])
-    event = strict_json(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
-    require(data["base_sha"] == env["GITHUB_SHA"] and event["workflow_run"]["head_sha"] == head)
+    if key is None or {"GH_TOKEN", "GITHUB_TOKEN", "OPENROUTER_API_KEY"}.intersection(env):
+        return "INVALID_CONFIG"
+    try:
+        raw = local(env, "input").read_bytes()
+        data = strict_json(raw)
+        head = sha(data["head_sha"])
+        event = strict_json(Path(env["GITHUB_EVENT_PATH"]).read_bytes())
+        require(data["base_sha"] == env["GITHUB_SHA"] and event["workflow_run"]["head_sha"] == head)
+    except (KeyError, OSError, TypeError, ValueError, ReviewError):
+        return "INVALID_INPUT"
     child = {"AI_REVIEW_ENABLED": "true", "AI_REVIEW_MODEL": env.get("AI_REVIEW_MODEL", ""),
              "AI_REVIEW_EFFORT": env.get("AI_REVIEW_EFFORT", "medium"),
              "AI_REVIEW_MAX_FINDINGS": str(limit), "OPENROUTER_API_KEY": key}
     # Create before launch. Timeout, crash and malformed responses all spend this attempt.
-    with local(env, "result").open("xb") as stream:
-        process = subprocess.run(
-            [sys.executable, "-E", "-S", "-B", str(ENGINE / "review.py"), "--input", "-",
-             "--head-sha", head, "--base-sha", data["base_sha"]],
-            input=raw, env=child, timeout=45, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        result = strict_json(process.stdout)
-        checked_result(process.returncode, result, data, limit)
-        stream.write(encode([process.returncode, result]))
+    try:
+        with local(env, "result").open("xb") as stream:
+            try:
+                process = subprocess.run(
+                    [sys.executable, "-E", "-S", "-B", str(ENGINE / "review.py"),
+                     "--diagnostic", "--input", "-", "--head-sha", head,
+                     "--base-sha", data["base_sha"]],
+                    input=raw, env=child, timeout=45, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                return "TIMEOUT"
+            status = process.returncode
+            require(type(status) is int and status in (0, 1, 2, 4))
+            result = strict_json(process.stdout)
+            if status == 4:
+                return failure_label(result)
+            checked_result(status, result, data, limit)
+            stream.write(encode([status, result]))
+    except Exception:
+        return "PROCESS_ERROR"
 
 
 def publish(api, env, review, limit):
@@ -110,12 +142,16 @@ def publish(api, env, review, limit):
 
 
 def execute(stage, env, key):
-    context(env)
+    try:
+        context(env)
+    except (KeyError, TypeError, ValueError):
+        if stage == "engine":
+            return "INVALID_INPUT"
+        raise
     setting = env.get("AI_REVIEW_MAX_FINDINGS", "5")
     require(setting in ("1", "2", "3", "4", "5"))
     if stage == "engine":
-        run_engine(env, int(setting), key)
-        return
+        return run_engine(env, int(setting), key)
     require(key is None)
 
     api = GitHub(env["GH_TOKEN"])
@@ -148,12 +184,15 @@ def main(stage, env, *, key=None):
         clean = dict(env)
         injected = clean.pop("OPENROUTER_API_KEY", None)
         require(key is None or injected is None)
-        execute(stage, clean, key if key is not None else injected)
-        return 0
+        failure = execute(stage, clean, key if key is not None else injected)
+        if failure is None:
+            return 0
     except Exception:
         # Inputs, request bodies and remote exceptions must never reach the log.
-        print("AI review stopped. Manual review required.")
-        return 1
+        failure = "INVALID_CONFIG"
+    suffix = f" [{failure}]" if stage == "engine" else ""
+    print("AI review stopped. Manual review required." + suffix)
+    return 1
 
 
 if __name__ == "__main__":

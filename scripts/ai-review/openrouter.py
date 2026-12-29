@@ -80,7 +80,7 @@ def request_body(config, head, snapshot):
 
 def _read_response(response):
     if response.status != 200:
-        raise ReviewError("HTTP_ERROR")
+        raise ReviewError("HTTP_ERROR", http_status=response.status)
     media = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
     if media != "application/json" or response.getheader("Content-Encoding", "identity") != "identity":
         raise ReviewError("INVALID_RESPONSE")
@@ -121,8 +121,20 @@ def post(config, body):
         connection.close()
 
 
+def _provider_error(value):
+    return (isinstance(value, dict) and type(value.get("code")) is int
+            and isinstance(value.get("message"), str))
+
+
 def model_content(raw):
     envelope = strict_json(raw)
+    if isinstance(envelope, dict):
+        choices = envelope.get("choices")
+        if (_provider_error(envelope.get("error"))
+                or (isinstance(choices, list) and len(choices) == 1
+                    and isinstance(choices[0], dict)
+                    and _provider_error(choices[0].get("error")))):
+            raise ReviewError("PROVIDER_ERROR")
     # Keep transport metadata out of the model schema. Unknown fields must not
     # silently override a stop reason (e.g. a truncation or a partial stream).
     if not (isinstance(envelope, dict) and envelope.keys() <= {

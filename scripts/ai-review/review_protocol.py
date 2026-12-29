@@ -30,13 +30,21 @@ ERRORS = {
     "INVALID_ARGUMENTS", "INVALID_CONFIG", "INVALID_INPUT", "TIMEOUT", "TRANSPORT_ERROR",
     "HTTP_ERROR", "RESPONSE_TOO_LARGE", "INVALID_RESPONSE", "INTERNAL_ERROR",
 }
+DIAGNOSTIC_CODES = ERRORS | {"INVALID_SCHEMA", "PROVIDER_ERROR"}
+HTTP_STATUSES = (400, 401, 402, 403, 408, 429, 502, 503)
 
 
 class ReviewError(Exception):
     """Only a fixed code crosses an error boundary."""
 
-    def __init__(self, code):
-        self.code = code if code in ERRORS or code in OUTCOMES else "INTERNAL_ERROR"
+    def __init__(self, code, *, http_status=None):
+        if type(code) is not str or (code not in DIAGNOSTIC_CODES and code not in OUTCOMES):
+            code = "INTERNAL_ERROR"
+        self.code = "INVALID_RESPONSE" if code in ("INVALID_SCHEMA", "PROVIDER_ERROR") else code
+        self.receipt: dict[str, str | int] | None = {"code": code} if code in DIAGNOSTIC_CODES else None
+        if (self.receipt is not None and code == "HTTP_ERROR" and type(http_status) is int
+                and http_status in HTTP_STATUSES):
+            self.receipt["http_status"] = http_status
 
 
 def _unique(pairs):
