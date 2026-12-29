@@ -62,6 +62,18 @@
 
 ## 운영과 점검
 
+엔진 단계에서 실패하면 기존 수동 검토 안내에 고정 진단만 덧붙인다.
+`INVALID_ARGUMENTS`/`INVALID_INPUT`/`INVALID_CONFIG`는 인자·입력·설정, `TRANSPORT_ERROR`/`TIMEOUT`은
+전송·시간 초과, `HTTP_ERROR`는 비정상 HTTP 상태, `INVALID_RESPONSE`/`INVALID_SCHEMA`는
+응답 형식·모델 결과 검증, `RESPONSE_TOO_LARGE`는 응답 한도 초과를 뜻한다.
+`INTERNAL_ERROR`는 엔진 내부 실패, `PROCESS_ERROR`는 실행기·자식 결과 계약 실패다.
+`HTTP_ERROR`에 붙을 수 있는 숫자는 `400`, `401`, `402`, `403`, `408`, `429`, `502`, `503`뿐이다.
+[OpenRouter 오류 계약](https://openrouter.ai/docs/api_reference/errors-and-debugging)에 따라
+HTTP 200이어도 최상위 또는 단일 응답 항목에서 확인된 공급자 오류는 `PROVIDER_ERROR`로 실패한다.
+응답 본문, 내장 오류 코드·메타데이터, 자식 프로세스 출력과 예외 원문은 기록하지 않는다.
+어떤 진단도 실패를 성공으로 바꾸거나 게시·재시도·새 예약을 허용하지 않는다. 새 게시기는
+기본 브랜치에 반영되기 전에는 실제 실행에서 확인할 수 없다.
+
 저장소 변수 `AI_REVIEW_ENABLED`가 정확히 `true`일 때만 동작한다. `AI_REVIEW_MODEL`이
 비어 있으면 엔진 기본 모델을 쓴다. `AI_REVIEW_EFFORT` 기본값은 `medium`,
 `AI_REVIEW_MAX_FINDINGS`는 1~5로 기본값은 5다. `OPENROUTER_API_KEY`는 비밀로 관리한다.

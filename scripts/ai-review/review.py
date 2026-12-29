@@ -38,6 +38,9 @@ def read_input(source, stdin):
 
 
 def run(argv, env, stdin):
+    diagnostic = bool(argv) and argv[0] == "--diagnostic"
+    if diagnostic:
+        argv = argv[1:]
     head = total = None
     try:
         head, base, source = arguments(argv)
@@ -49,7 +52,10 @@ def run(argv, env, stdin):
 
         body = request_body(config, head, snapshot)
         content = model_content(post(config, body))
-        findings = validate_findings(content, head, snapshot.right, config.limit)
+        try:
+            findings = validate_findings(content, head, snapshot.right, config.limit)
+        except ReviewError:
+            raise ReviewError("INVALID_SCHEMA") from None
         if not snapshot.complete:
             code = "INCOMPLETE_COVERAGE"
         elif not findings:
@@ -60,9 +66,13 @@ def run(argv, env, stdin):
             code = "FINDINGS"
         return render(code, head, total, len(snapshot.files), findings)
     except ReviewError as error:
+        if diagnostic and error.receipt is not None:
+            return 4, error.receipt
         return render(error.code, head, total)
     except Exception:
         # Exceptions can contain request headers, local paths or remote bodies.
+        if diagnostic:
+            return 4, {"code": "INTERNAL_ERROR"}
         return render("INTERNAL_ERROR", head, total)
 
 
