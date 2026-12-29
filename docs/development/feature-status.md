@@ -1,6 +1,6 @@
 # 기능 상태와 단계별 전환 근거
 
-> **Draft 동기화 안내.** 이 문서는 [`63bfa7344d50b3300489236bea8408f7b2d0efd0`](https://github.com/mixedsider/hormia-os/tree/63bfa7344d50b3300489236bea8408f7b2d0efd0)(PR #74 병합) 시점의 Phase 1 무권한 합성 구현 증거를 기록한 Draft이며, 별도 수정 중인 보고서 단위시험 4건의 동일 SHA 회귀 재검증 후 갱신 대상이다. 상태는 `IMPLEMENTED`까지만 기록하며 `VERIFIED` 승격과 Phase 1 → 2 전환 승인은 기록하지 않는다. Phase 2 착수·실권한 연결·외부 반입은 미승인 상태다.
+> **Draft 동기화 안내.** 이 문서는 [`63bfa7344d50b3300489236bea8408f7b2d0efd0`](https://github.com/mixedsider/hormia-os/tree/63bfa7344d50b3300489236bea8408f7b2d0efd0)(PR #74 병합) 시점의 Phase 1 무권한 합성 구현 증거를 기록한 Draft이며, 기준 SHA의 `tests/ci-report` 단위시험 4건 실패 수정 후 동일 SHA 회귀 재검증 결과로 갱신 대상이다. 상태는 `IMPLEMENTED`까지만 기록하며 `VERIFIED` 승격과 Phase 1 → 2 전환 승인은 기록하지 않는다. Phase 2 착수·실권한 연결·외부 반입은 미승인 상태다.
 
 기존 증거의 기준 커밋은 [bb1ab5cef3148c77ef97e6510746461b737ca539](https://github.com/mixedsider/hormia-os/tree/bb1ab5cef3148c77ef97e6510746461b737ca539)이다. [이슈 #8](https://github.com/mixedsider/hormia-os/issues/8)은 `not_planned`로 닫혔고 [#29](https://github.com/mixedsider/hormia-os/issues/29)가 검토 과제를 이어받았다. 현재 합성 구현 증거의 기준 커밋은 PR #74가 병합된 [`63bfa7344d50b3300489236bea8408f7b2d0efd0`](https://github.com/mixedsider/hormia-os/commit/63bfa7344d50b3300489236bea8408f7b2d0efd0)(`feat: integrate the synthetic Phase 1 cognitive cycle`)이다.
 
@@ -10,7 +10,7 @@
 
 - **Phase 0 → 1 전환 승인.** 사용자는 목적·정책 경계·기능 계약·비교 계획·실패 조건을 대조해 아래 무권한 합성 시험 범위에서 전환을 승인했다. 이 승인은 Phase 1 성공이나 Phase 2 전환 승인이 아니다.
 - **설계별 결정.** [ADR 색인](../adr/README.md)의 0001~0005와 0009는 Phase 1에 필요한 명시 범위만 채택했다. 0009는 무권한 인지 판단에 적용되는 불변 조건만 포함한다. 0006~0008은 제안(`PROPOSED`)으로 유지하며 모의 시험으로 실제 앱 연동·외부 반입·OS 격리를 승인하지 않는다.
-- **별도 착수 승인.** 사용자는 Rust 무권한 합성 시제품 착수를 별도로 승인했다. 기존 계획대로 [#30](https://github.com/mixedsider/hormia-os/issues/30)은 #29 완료 후 진행하도록 기록됐고, 이후 #30~[#37](https://github.com/mixedsider/hormia-os/issues/37)이 `63bfa7344d50b3300489236bea8408f7b2d0efd0`(PR #74)까지 병합돼 무권한 합성 인지 주기 통합이 구현됐다. 독립 검증 완료(`VERIFIED`), [#26](https://github.com/mixedsider/hormia-os/issues/26) 종료 및 Phase 2 착수는 아직 승인되지 않았다.
+- **별도 착수 승인 (과거 위임 전달 기록).** 위 결정 전달 기록에 따라 사용자는 Rust 무권한 합성 시제품 착수를 별도로 승인했으며, 이는 GitHub 독립 리뷰 승인과 별개다. 기존 계획대로 [#30](https://github.com/mixedsider/hormia-os/issues/30)은 #29 완료 후 진행하도록 기록됐고, 이후 #30~[#37](https://github.com/mixedsider/hormia-os/issues/37)이 `63bfa7344d50b3300489236bea8408f7b2d0efd0`(PR #74)까지 병합돼 무권한 합성 인지 주기 통합이 구현됐다. 독립 검증 완료(`VERIFIED`), [#26](https://github.com/mixedsider/hormia-os/issues/26) 종료 및 Phase 2 착수는 아직 승인되지 않았다.
 
 ## 기능별 증거
 
@@ -18,8 +18,8 @@
 
 | 기능 | 현재 상태 | 기준 시점 자료 (`63bfa7344d50b3300489236bea8408f7b2d0efd0`) | 아직 없는 증거·승인 |
 | --- | --- | --- | --- |
-| 목표 판단과 동인 (합성 범위 `APPROVED`) | `IMPLEMENTED` | [인지 시험](../architecture/cognitive-scenarios.md), [동인 시험](../architecture/drive-scenarios.md), [tests/phase1_cycle.rs](../../tests/phase1_cycle.rs), [tests/support/phase1/remaining.rs](../../tests/support/phase1/remaining.rs) | 보고서 단위시험 4건 수정 후 동일 SHA 회귀 재검증, 독립 검토자의 재현 확인(`VERIFIED`), 실모델·실측 비교 |
-| 기억 정정 (합성 범위 `APPROVED`) | `IMPLEMENTED` | [기억 시험](../architecture/memory-scenarios.md), [tests/phase1_cycle.rs](../../tests/phase1_cycle.rs), [tests/support/phase1/remaining.rs](../../tests/support/phase1/remaining.rs) | 보고서 단위시험 4건 수정 후 동일 SHA 회귀 재검증, 독립 검토자의 재현 확인(`VERIFIED`), 물리 삭제 보장 |
+| 목표 판단과 동인 (합성 범위 `APPROVED`) | `IMPLEMENTED` | [인지 시험](../architecture/cognitive-scenarios.md), [동인 시험](../architecture/drive-scenarios.md), [tests/phase1_cycle.rs](../../tests/phase1_cycle.rs), [tests/support/phase1/remaining.rs](../../tests/support/phase1/remaining.rs) | `tests/ci-report` 단위시험 4건 수정 후 동일 SHA 회귀 재검증, 독립 검토자의 재현 확인(`VERIFIED`), 실모델·실측 비교 |
+| 기억 정정 (합성 범위 `APPROVED`) | `IMPLEMENTED` | [기억 시험](../architecture/memory-scenarios.md), [tests/phase1_cycle.rs](../../tests/phase1_cycle.rs), [tests/support/phase1/remaining.rs](../../tests/support/phase1/remaining.rs) | `tests/ci-report` 단위시험 4건 수정 후 동일 SHA 회귀 재검증, 독립 검토자의 재현 확인(`VERIFIED`), 물리 삭제 보장 |
 | 실행 중개와 복구 (`PROPOSED`) | `PROPOSED` | [실행 계약](../architecture/runtime.md), [교차 시험](../architecture/cross-subsystem-scenarios.md) | Phase 2 모의 집행 경계 통합 시험과 Phase 3 실제 OS 독립 복구 결과 |
 | 기능 발견·취득·격리 (`PROPOSED`) | `PROPOSED` | [인터페이스 시험](../architecture/interface-scenarios.md), [능력 시험](../architecture/capability-scenarios.md) | 구현 교체·철회 때 실행권과 잔류 효과를 독립 대조한 결과 및 ADR 0006~0008 채택 결정 |
 
@@ -29,10 +29,10 @@
 
 - **이전 기준선 (`bb1ab5cef3148c77ef97e6510746461b737ca539`).** Cargo 명세·제품 소스·실연동·공개 릴리스가 없었고, `./scripts/test`에서 [하네스](../../tests/README.md) 자체 시험 7건이 통과했으며 `product suites: 0`으로 제품 시험은 실행되지 않았다. [신뢰된 정책 검사](../../.github/workflows/agent-policy.yml)는 저장소 협업 절차를 시험한다.
 - **`63bfa7344d50b3300489236bea8408f7b2d0efd0` 당시 검증 사실.**
-  - `./scripts/test`: Rust `168`건(통합 시험 `58`건: `tests/phase1_cycle.rs` 31건 + `tests/support/phase1/remaining.rs` 27건 포함), 하네스 `7`건, `check_local` `2`건, `fmt`/`clippy` 성공.
-  - push CI 실행 `52578313144`: 성공.
-  - 보고서 단위시험: 별도 `4`건 실패가 확인됐으며 본 Draft 작성 시점 기준 **미해결** 상태다.
-- **동일 SHA 회귀 후 갱신 사항.** 보고서 단위시험 4건 수정이 반영되면 동일 확정 SHA의 `./scripts/test`·보고서 단위시험·push CI 결과와 독립 검토자의 재현 확인 링크로 위 시점 사실 및 상태(`IMPLEMENTED` → `VERIFIED` 여부)를 갱신한다. 그 전까지 미해결 항목을 완료로 표시하지 않는다.
+  - `./scripts/test`: Rust `168`건(통합 시험 `58`건: `tests/phase1_cycle.rs` 31건 + `tests/support/phase1/remaining.rs` 27건 포함), 하네스 `7`건, `check_local` `2`건(`tests/ci-report` 단위시험과 별개), `fmt`/`clippy` 성공.
+  - push CI [52578313144](https://github.com/mixedsider/hormia-os/actions/runs/52578313144) (`push`, SHA `63bfa7344d50b3300489236bea8408f7b2d0efd0`): `success`.
+  - `tests/ci-report` 단위시험 (`check_local` `2`건과 별개): 기준 SHA `63bfa7344d50b3300489236bea8408f7b2d0efd0`에서 총 `50`건 중 `46`건 통과·`4`건 실패가 확인됐으며 본 Draft 작성 시점 기준 **미해결** 상태다. 별도 수정안의 검증 결과는 기준 SHA 결과와 구분한다.
+- **동일 SHA 회귀 후 갱신 사항.** `tests/ci-report` 단위시험 4건 수정이 반영되면 동일 확정 SHA의 `./scripts/test`·`tests/ci-report` 단위시험·push CI 결과와 독립 검토자의 재현 확인 링크로 위 시점 사실 및 상태(`IMPLEMENTED` → `VERIFIED` 여부)를 갱신한다. 수정안 검증 결과를 기준본 `63bfa7344d50b3300489236bea8408f7b2d0efd0`의 통과 결과로 소급 표시하지 않으며, 회귀 재검증 전까지 미해결 항목을 완료로 표시하지 않는다.
 
 ### Phase 1 합성 시제품 5가지 기준별 시험 근거
 
@@ -83,7 +83,7 @@
 - **Phase 2 모의 집행 경계 통합 시험.** 모의 집행 런타임(broker/실행 경계)에서의 모델 교체·도구 계약·권한 거부·중지·체크포인트·중복 방지 통합 시험은 미수행이다([품질 기준](../principles/quality.md)).
 - **실모델 연동·자원/비용 실측·일반 Debian 단순 스크립트 대비 기준선 비교.** 가상 수치(`SyntheticIntervention`) 비교만 존재하며 실측값과 실모델 연동은 없다([첫 검증](../validation.md), [ADR 색인](../adr/README.md) 0003).
 - **외부 앱 연동·능력 자율 취득·실제 OS 격리.** ADR 0006~0008은 `PROPOSED`이며 실연동·외부 반입이 보류돼 있다.
-- **보고서 단위시험 4건 및 독립 재현 검증.** `63bfa7344d50b3300489236bea8408f7b2d0efd0` 기준 보고서 단위시험 4건 실패(미해결)와 동일 SHA 독립 재현 확인이 남아 있다.
+- **`tests/ci-report` 단위시험 4건 및 독립 재현 검증.** 기준 SHA `63bfa7344d50b3300489236bea8408f7b2d0efd0`에서 `tests/ci-report` 단위시험 `50`건 중 `46`건 통과·`4`건 실패(`check_local` `2`건과 별개, 미해결)와 동일 SHA 독립 재현 확인이 남아 있다.
 
 ## 단계별로 남은 증거
 
@@ -92,7 +92,7 @@
 | 단계 | 기준 커밋에서 확인한 자료 | 전환 결정 또는 추가로 필요한 증거 |
 | --- | --- | --- |
 | Phase 0 · 기반 | [목적](../vision.md), [정책 경계](../control.md), [기능 계약](../principles/architecture.md), [비교 계획과 실패 조건](../validation.md) | 다섯 항목을 함께 검토해 Phase 1 무권한 합성 시제품 범위로 전환 승인 |
-| Phase 1 · 인지 시제품 | 목표·동인·기억 시험표 및 `63bfa7344d50b3300489236bea8408f7b2d0efd0` 무권한 합성 구현(`IMPLEMENTED`: Rust `168`·통합 `58`·하네스 `7`·`check_local` `2`·`fmt`/`clippy`, push CI `52578313144`; 보고서 단위시험 별도 4건 실패 미해결) | 보고서 단위시험 4건 보정 및 동일 SHA 회귀 재검증, 독립 검토자의 재현 확인(`VERIFIED`), 사람의 Phase 1 → 2 전환 검토·승인 (미완료) |
+| Phase 1 · 인지 시제품 | 목표·동인·기억 시험표 및 `63bfa7344d50b3300489236bea8408f7b2d0efd0` 무권한 합성 구현(`IMPLEMENTED`: Rust `168`·통합 `58`·하네스 `7`·`check_local` `2`·`fmt`/`clippy`, push CI [52578313144](https://github.com/mixedsider/hormia-os/actions/runs/52578313144) `success`; `tests/ci-report` 단위시험 `50`건 중 `46` 통과·`4` 실패 미해결, `check_local` `2`건과 별개) | `tests/ci-report` 단위시험 4건 보정 및 동일 SHA 회귀 재검증, 독립 검토자의 재현 확인(`VERIFIED`), 사람의 Phase 1 → 2 전환 검토·승인 (미완료) |
 | Phase 2 · 런타임 | [실행 시험표](../architecture/scenarios.md)와 하네스 자체 시험 결과 (미착수) | 모의 집행 경계에서 모델 교체·도구 계약·권한 거부·중지·체크포인트·중복 방지 통합 시험을 통과한 기록 |
 | Phase 3 · Debian 통합 | [일반 Debian 비교 계획](../validation.md)과 [격리 설계](../architecture/capability-isolation.md) | 별도 검토·승인 후 폐기용 일반 Debian에서 OS 주체·프로세스 분리, 우회 방지, 실제 전원 단절 복구, 설치·제거와 오프라인 부팅·복구를 재현한 결과. 같은 조건의 기준선 비교와 별도 배포 필요성 판단 |
 | Phase 4 · 배포 | 별도 배포 필요성 미정 | 필요성 근거와 깨끗한 환경에서 빌드·설치·업데이트·롤백 및 보안 유지 절차를 검증한 결과 |
