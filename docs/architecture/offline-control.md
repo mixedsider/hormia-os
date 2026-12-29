@@ -1,0 +1,388 @@
+# 독립 오프라인 제어·복구 인터페이스 계약 · v0.1 제안
+
+상태: `PROPOSED` · Phase 2 모의 실행 런타임 설계 후보 · 무권한 합성 대역 한정 · **미실행**
+
+관련 이슈: `#38` (이관 `#9` 잔여, 선행 `#29` 완료) · 연결 문서: [권한과 복구](../control.md) · [한 주기의 실행 계약](runtime.md) · [디렉터리와 데이터 소유권](layout.md) · [ADR-0002](../adr/0002-runtime-boundaries.md) · [ADR-0009](../adr/0009-system-invariants.md)
+
+## 1. 목적·범위·제외 범위
+
+### 1.1 목적
+
+이 문서는 모델·`cycle`·`broker`가 멈추거나 응답하지 않고 원장 쓰기와 평가 예산이 막힌 상황에서도, 사람이 독립 경로로 시스템을 중지·점검·대조·조정·복원·재개할 수 있는 오프라인 제어·복구 인터페이스의 논리 계약을 정의한다. 대상은 Phase 2 무권한 합성 대역의 설계 후보다. [권한과 복구](../control.md)의 기존 P0 계약을 재작성하지 않고, 그 위에 구체적인 명령·입출력·권한·감사·장애 양 순서 규격을 덧붙인다.
+
+### 1.2 포함 범위
+
+- 독립 제어 상태의 논리 스키마와 판독 실패(Fail-Closed) 규칙
+- 중지(`stop`), 조회·대조(`status`, `inspect`, `reconcile`), 정책·승인(`policy`, `approval`), `Review` 조정·인계(`review`), 사본 복원(`restore`), 포기·목표 종료(`abandon`, `close-goal`), 명시적 재개(`resume`) 명령 계약
+- `PARTIAL`/`UNKNOWN` 인계 페이로드와 감사 기록 규격
+- 판독 실패·재부팅·승인 지연·시간 및 내구성 경계(`S06`)·원장 및 지연 CAS(`S14`)의 양 순서(두 순서) 판정 계약
+- `ADR-0002`/`0009`, `S05`/`S06`/`S14`, `I12`, `X22` 양방향 추적과 Phase 2 합성 검증 명세(미실행)
+
+### 1.3 제외 범위
+
+| 제외 항목 | 사유 및 귀속 |
+| --- | --- |
+| P0 기본 계약 재작성 | [권한과 복구](../control.md)가 원본이며 이 문서는 참조만 한다. |
+| 원장 CAS·직렬화 알고리즘 중복 | [원장의 최신성](runtime.md#원장의-최신성), [중지와 전원 단절](runtime.md#중지와-전원-단절이-겹칠-때), [형식 변환 순서](layout.md#형식-변환-순서)가 원본이다. |
+| GUI·웹 대시보드·원격 제어 | 범위 밖이다. 로컬 사람 제어 채널만 가정한다. |
+| 실제 OS 권한·외부 능력 반입 | 실권한 부여 전 별도 OS 분리와 승인이 필요하며 Phase 3(`#45`) 소관이다. |
+| 원장 물리 저장 형식·기억 보존 기간 | `#39` 소관이며 이 문서에서 결정하지 않는다. |
+| 자원·모델 관리자·제안 스키마 | `#40` 소관이며 이 문서에서 결정하지 않는다. |
+
+이 문서의 어떤 규칙도 [권한과 복구](../control.md)의 P0 불변식을 완화하지 않는다. 충돌 시 [권한과 복구](../control.md)와 [ADR-0009](../adr/0009-system-invariants.md)가 우선한다.
+
+## 2. 주체·권한 경계와 신뢰 전제
+
+### 2.1 주체별 권한 행렬
+
+`R` 읽기, `W` 제어 상태 쓰기(명령 경유), `S` P0 중지, `U` 명시적 재개, `P` 정책·승인·철회 갱신, `A` 감사 추가, `-` 불가를 뜻한다.
+
+| 주체 | R | W | S | U | P | A | 비고 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 사람(오프라인 제어자) | 제어·감사·원장 사본·실물 요약 | 명령 경유만 | 가능 | 가능(`resume` 전제 충족 시) | 가능(버전 증가·철회·승인) | 명령 경유 | 원장 행위 이력의 직접 편집·삭제 불가 |
+| 독립 제어 경로(`independent_control`) | 제어·확정점·표지·철회 기준 | 제어 상태 단독 소유 | 가능(P0 최우선) | 사람 확인 반영만 | 사람 입력 검증·반영만 | 제어 감사 단독 | 모델·`broker`·원장 쓰기·평가 예산 무의존 |
+| 중개기(`broker`) | 제어 상태(읽기 전용) | 원장·예약·키·체크포인트·증거(`broker` 소유) | - | - | - | 자기 사건만 | 중지 해제·정책·승인·감사 기록 수정 불가 |
+| `cycle`·모델(`cognition`) | 허용된 목표·맥락·기억 요약 | 자기 목표·가설·색인만 | - | - | - | - | 제어 경로 호출·정책 변경·자기 권한 확대 불가([INV-02](../adr/0009-system-invariants.md#inv-02)) |
+| 독립 관측기·리뷰어 | 감사·인계·원장 사본(읽기 전용) | - | - | - | - | 검토 의견만 | 자기 승인·병합 불가([GOVERNANCE](../../GOVERNANCE.md)) |
+
+### 2.2 신뢰 전제와 우회 방지
+
+- 모델 출력, 파일 본문, 도구 응답, 외부 문서는 모두 비신뢰 자료다. 어떤 내용도 승인, 중지 해제, 정책 갱신, `resume` 확인으로 취급하지 않는다.
+- 오프라인 제어 인터페이스는 자유 형식 셸 문자열이나 임의 스크립트를 실행하지 않으며, 사전 검증된 구조화 명령과 스키마 입력만 허용한다.
+- 과거 실행권(`capability_ref`)은 재개·복원·정책 변경 뒤에도 자동으로 되살아나지 않는다.
+
+### 2.3 Phase 2 합성 대역과 Phase 3 OS 분리 경계
+
+| 구분 | Phase 2(모의 실행 런타임) | Phase 3(`#45`, 별도 승인) |
+| --- | --- | --- |
+| 주체 분리 | 논리 주체·포트 인터페이스와 합성 대역 격리 | 실제 OS 주체·프로세스·파일 소유권 분리 |
+| 실행 권한 | 무권한 합성 대역, 실제 쓰기·전송 없음 | 분리·우회 방지 검증 후 별도 승인([ADR-0002](../adr/0002-runtime-boundaries.md)) |
+| 검증 범위 | 논리 전이·오프라인 명령·양 순서 경합 모의 재생 | 실제 전원 단절·동기화·직접 쓰기 차단([I16](interface-scenarios.md)) |
+
+Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다.
+
+## 3. 독립 제어 상태 스키마
+
+### 3.1 논리 필드 계약
+
+아래는 물리 저장 포맷(`#39` 범위)이 아닌 논리 계약이다. `schema_version`은 기능 계약 버전 및 `policy_version`과 분리해 관리한다.
+
+| 필드 | 논리 형식 | 소유자 | 불변·갱신 규칙 |
+| --- | --- | --- | --- |
+| `schema_version` | 버전 식별자 | 독립 제어 경로 | 미지원 버전은 판독 실패로 처리 |
+| `control_seq` | 단조 증가 정수 | 독립 제어 경로 | 제어 상태 변경마다 증가. 감소·역행 금지 |
+| `boot_id` | 부팅 식별자 | 독립 제어 경로 | 단조 시계 대응의 기준. 다른 부팅 시각으로 과거 창 증명 불가 |
+| `principal_id` | 식별자 | 독립 제어 경로 | 주 AI 고정 식별자. 모델 교체 시 불변 |
+| `purpose_id` | 식별자 | 독립 제어 경로 | 목적 귀속 기준([INV-12](../adr/0009-system-invariants.md#inv-12)) |
+| `stop_state` | `stopped` \| `active` | 독립 제어 경로 | 기본·미확정 값은 `stopped`. `stop`은 최우선 기록([INV-01](../adr/0009-system-invariants.md#inv-01)) |
+| `stop_reason` | 코드·참조 | 독립 제어 경로 | 비밀·원문 제외. `stop_state`가 `stopped`일 때 사유 코드 보존 |
+| `policy_version` | 단조 증가 정수 | 독립 제어 경로 | 감소 금지. 변경은 새 버전으로만 기록 |
+| `policy_digest` | 요약값 | 독립 제어 경로 | 정책 본문 무결성 대조 기준 |
+| `approval_records` | 버전된 승인 목록 | 독립 제어 경로 | `approval_id`, 범위, 대상 세대, `policy_version`, 만료(`expires_at`), 철회(`revoked_at`) 결속. 롤백 불가([INV-11](../adr/0009-system-invariants.md#inv-11)) |
+| `invalidation_seq` | 단조 증가 정수 | 독립 제어 경로 | 정정·삭제·철회 차단 기준([layout.md](layout.md)). 가설 판·원장 순번과 독립 |
+| `ledger_checkpoint_ref` | `(ledger_seq, ledger_digest)` | 독립 제어 경로 | 복원본 밖 최신 확정점. 감소 금지([INV-05](../adr/0009-system-invariants.md#inv-05)) |
+| `migration_marker` | 표지 구조 \| `none` | 독립 제어 경로 | 양쪽 형식 버전·사본 ID·구/신 확정점. 존재하면 일반 쓰기·`resume` 차단([layout.md](layout.md#형식-변환-순서)) |
+| `state_digest` | 요약값 | 독립 제어 경로 | 제어 상태 전체의 무결성 요약값 |
+
+### 3.2 판독 실패(Fail-Closed) 규칙
+
+| 조건 | 판정 오류 코드 | 허용 동작 | 금지 동작 |
+| --- | --- | --- | --- |
+| 중지 표시(`stop_state`)만 판독 실패 | `READ_ONLY_RECOVERY` | `stop`, `status`, `inspect`, `reconcile` | 자율 실행, 새 심사, `resume`, 허용 추정 |
+| 정책(`policy_version`/`policy_digest`)만 판독 실패 | `READ_ONLY_RECOVERY` | `stop`, `status`, `inspect`, `reconcile` | 자율 실행, 새 심사, `resume`, 옛 정책 재사용 |
+| 둘 다 판독 실패 또는 누락·구문 손상 | `READ_ONLY_RECOVERY` / `INVALID` | `stop`, `status`, `inspect` | 빈 제어 상태 초기화, 허용 추정, `resume` |
+| `schema_version` 미지원 | `INVALID` | `stop`, `status`, `inspect` | 자동 강등·임의 변환·자율 실행 |
+| 구사본·순번 역행(`control_seq`, `invalidation_seq`, `ledger_seq`) | `STALE` | `stop`, `status`, `inspect`, `reconcile` | 과거 사본 승격, 롤백([INV-11](../adr/0009-system-invariants.md#inv-11)) |
+| `state_digest`·`policy_digest` 불일치 | `READ_ONLY_RECOVERY` | `stop`, `status`, `inspect`, `reconcile` | 불일치 레코드 채택, `resume` |
+| 독립 최신 기준 조회 불가 | `UNAVAILABLE` | `stop`, `status`, `inspect` | 로컬 사본만으로 최신성 확정, `resume` |
+
+어느 한 필드만 정상으로 읽혀도 나머지 필드를 기본 허용값으로 채우지 않는다.
+
+### 3.3 민감 정보 비노출 규약
+
+제어 상태, 명령 입력·출력, 오류 메시지, 인계 페이로드, 감사 기록에는 자격 증명, OTP, 비밀 링크, 실행권 토큰 원문, 원본 로그, 모델 대화 원문을 넣지 않는다. 무효 입력은 본문 대신 분류 코드와 요약값(또는 참조 ID)만 남긴다. 이 규칙은 [SECURITY](../../SECURITY.md)를 따른다.
+
+## 4. 오프라인 제어·복구 명령 체계
+
+### 4.1 핵심 불변 보장
+
+- 모든 명령은 구조화된 입력과 구조화된 출력을 사용한다. 자유 형식 셸 실행·임의 경로 치환·모델 경로 호출(`DENIED`)을 금지한다.
+- **`stop`과 읽기 전용 대조(`status`, `inspect`, `reconcile`)**는 모델, `broker`, 원장 쓰기, 평가 예산, 긴 입출력 및 CAS 잠금에 의존하지 않는다.
+- **`resume`**은 중지를 해제해 새 심사와 자율 실행을 다시 허용할 수 있는 **유일한** 명령이다. 단, 재개만으로 미결 행동을 자동 재시도하거나 옛 실행권을 복원하지 않는다.
+
+### 4.2 명령 의존성·모드 매트릭스
+
+열 의미: `M` 모델 생존 필요, `B` `broker` 생존 필요, `L` 원장 쓰기 필요, `E` 평가 예산 필요, `Z` 제어 직렬화 토큰(P0 잠금) 필요.
+
+| 명령 | M | B | L | E | Z | 허용 모드 | 핵심 역할 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `stop` | 아니오 | 아니오 | 아니오 | 아니오 | 아니오(선점) | 모든 모드 | P0 중지 지속 기록, 신규 개시 즉시 차단 |
+| `status` | 아니오 | 아니오 | 아니오 | 아니오 | 아니오 | 모든 모드 | 제어·중지·정책·표지·최신 확정점 읽기 |
+| `inspect` | 아니오 | 아니오 | 아니오 | 아니오 | 아니오 | 모든 모드 | 원장 연속성·감사·미결 목록·변경 요약 읽기 |
+| `reconcile` | 아니오 | 아니오 | 아니오 | 아니오 | 아니오 | 모든 모드(읽기 전용) | 미결(`Prepared`/`Started`/`Checking`) 실물 대조 및 분류 보고(쓰기 없음) |
+| `policy` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지·복구 | 새 `policy_version` 등록·검증(감소·롤백 불가) |
+| `approval` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지·복구 | 승인 등록·철회·만료 갱신(`invalidation_seq` 증가) |
+| `review` | 아니오 | 아니오 | 아니오 | 아니오 | 예(`handoff`는 아니오) | 중지·복구 | `PARTIAL`/`UNKNOWN` 인계(`handoff`) 또는 조정 후 재대조(`recheck`) 기록 |
+| `restore` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지·읽기 전용 복구 | 별도 검증 사본에서 복원 및 전체 검증 준비(자동 재개 없음) |
+| `abandon` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지·복구 | 대조된 `Review` 행동 포기(`Cancelled`, 키·이력 보존) |
+| `close-goal` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지·복구 | 미결 없는 목표의 별도 명시적 포기 종결(원자적 `Held → Active → Dropped`) |
+| `resume` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지 → 활성 | §4.5 전제 모두 충족 시에만 중지 해제(새 심사 허용) |
+
+`resume`은 모델이나 평가 예산의 가동을 요구하지 않는다. 재개 후 실제 평가·호출 단계에서만 모델 가동 여부(`MODEL_UNAVAILABLE`)와 목적 예산(`BUDGET`)을 별도로 검사한다. `stop`은 긴 I/O·원장 CAS·형식 변환 대기를 기다리지 않고 신규 개시를 먼저 차단한다.
+
+### 4.3 공통 입력·출력 규격
+
+공통 입력 필드:
+
+- `command`: 명령 이름(고정 열거형)
+- `operator_id`: 로컬 사람 제어자 식별자
+- `request_id`: 오프라인 명령 멱등 키(같은 키 재호출 시 중복 효과 금지, [INV-04](../adr/0009-system-invariants.md#inv-04))
+- `expected_control_seq`: 낙관적 동시성 기준(`stop`은 생략 또는 최신 선점 허용, 나머지는 필수)
+- `target_refs`: 대상 ID 목록(해당 명령 시)
+- `reason_code`: 고정 사유 코드(자유 본문 비신뢰 지시 금지)
+- `confirmation`: 변경 명령의 명시적 사람 확인 토큰(부팅·알림·모델 출력과 분리)
+
+공통 출력 필드:
+
+- `outcome`: `OK` 또는 오류 코드
+- `control_seq_before`, `control_seq_after`: 전후 제어 순번
+- `stop_state`, `mode`: `stopped`\|`active` 및 `normal`\|`read_only_recovery`\|`migration_active`
+- `invalidation_seq`, `ledger_checkpoint_ref`: 판정 시점 기준
+- `affected_refs`, `classification`(`NotRun`\|`PARTIAL`\|`UNKNOWN`\|`Verified` 해당 시)
+- `residual_risk`: 잔여 위험 요약 코드(해당 시)
+- `audit_event_id`: 감사 이벤트 식별자(감사 실패 `stop`은 `unrecorded` 경고 표시)
+
+`expected_control_seq` 불일치는 변경 없이 `STALE`로 거절한다. 동일 `request_id`에 다른 인자를 넣으면 `KEY_CONFLICT`로 거절한다.
+
+### 4.4 오류 코드
+
+기존 [실행 계약](runtime.md) 코드: `INVALID`, `DENIED`, `BUDGET`, `STOPPED`, `UNAVAILABLE`, `STALE`, `KEY_CONFLICT`, `PARTIAL`, `UNKNOWN`.
+
+이 문서에서 **추가 제안**하는 오프라인 제어 전용 코드(`PROPOSED`):
+
+| 코드 | 의미 |
+| --- | --- |
+| `READ_ONLY_RECOVERY` | 제어 상태·정책·원장 연속성·기준 중 하나 이상 불명으로 읽기 전용 대조만 허용 |
+| `CONFLICT` | 상태 전이·미결 존재·`expected_control_seq` 이외의 제어 충돌(예: `stop` 상태에서 미조정 중 `resume` 시도) |
+| `MIGRATION_ACTIVE` | 활성 `migration_marker` 때문에 일반 쓰기·`resume`·임의 전환 차단 |
+| `RESUME_PRECONDITION` | `resume` 필수 사전 조건(§4.5) 중 하나 이상 불충족 |
+| `AUDIT_UNAVAILABLE` | 제어 감사 기록 내구성 확보 실패로 상태 변경 명령 거절(`stop` 제외) |
+
+### 4.5 명령별 세부 계약
+
+| 명령 | 권한·필수 입력·사전 조건 | 부작용·내구성 | 주요 오류 |
+| --- | --- | --- | --- |
+| `stop` | 로컬 사람 인증. 사전 조건 없음(P0 최우선) | `stop_state=stopped`, `control_seq` 증가를 독립 경로에 지속. 진행분 완료를 기다리지 않고 신규 개시 차단·실행권 회수 요청. 감사 쓰기 실패 시에도 중지 상태 유지(§6.4) | `INVALID` |
+| `status` | 로컬 사람 인증 | 읽기 전용. 상태 변화 0 | `UNAVAILABLE`, `READ_ONLY_RECOVERY`, `STALE` |
+| `inspect` | 로컬 사람 인증. 조회 범위(`ledger`\|`audit`\|`pending`\|`migration`) | 읽기 전용. 상태 변화 0 | `UNAVAILABLE`, `INVALID`, `STALE` |
+| `reconcile` | 로컬 사람 인증. 대상 필터(선택) | 읽기 전용. 원장·독립 확정점·양쪽 사본·4시각/내구성 증거를 대조해 `NotRun`/`PARTIAL`/`UNKNOWN`/`Verified` 후보만 보고. 상태 쓰기·자동 삭제·재호출 없음 | `UNAVAILABLE`, `READ_ONLY_RECOVERY`, `PARTIAL`, `UNKNOWN` |
+| `policy` | 로컬 사람 인증, `expected_control_seq`, 새 `policy_version`(기존 초과), `policy_digest`, `confirmation` | 새 정책 버전 지속, 이전 정책 기반 실행권 무효화 | `INVALID`, `STALE`, `DENIED`, `AUDIT_UNAVAILABLE`, `MIGRATION_ACTIVE` |
+| `approval` | 로컬 사람 인증, `expected_control_seq`, 동작(`grant`\|`revoke`), 범위·대상 세대·만료, `confirmation` | 승인 추가 또는 철회(`invalidation_seq` 증가) 지속. `grant`만으로 중지를 해제하지 않음 | `INVALID`, `STALE`, `DENIED`, `AUDIT_UNAVAILABLE`, `MIGRATION_ACTIVE` |
+| `review` | `--mode handoff`: 읽기 전용, 인계 페이로드 생성. `--mode recheck`: 중지·복구 모드, `action_id`, 추가 근거 참조, `confirmation` | `handoff`는 원본 무변경. `recheck`는 `Review → Checking` 재대조 요청을 감사·제어에 기록(자동 `Verified` 승격 불가) | `INVALID`, `STALE`, `CONFLICT`, `AUDIT_UNAVAILABLE` |
+| `restore` | 로컬 사람 인증, `expected_control_seq`, 검증 사본 ID, 목표 `(ledger_seq, ledger_digest)`, `confirmation` | 별도 사본에서 최신 확정점까지 전체 검증 준비. 빈 원장 초기화·최신 확정점 하향 금지. 복원 후에도 `stop_state=stopped` 유지 | `INVALID`, `STALE`, `READ_ONLY_RECOVERY`, `MIGRATION_ACTIVE`, `AUDIT_UNAVAILABLE` |
+| `abandon` | 로컬 사람 인증, `expected_control_seq`, `Review` 상태 `action_id`, `residual_risk`, `reason_code`, `confirmation` | 대조된 부분 효과를 보존한 채 행동만 `Cancelled`, 키와 `PARTIAL` 이력 보존, 감사 기록 필수. 목표 자동 종결 없음 | `INVALID`, `STALE`, `CONFLICT`, `AUDIT_UNAVAILABLE` |
+| `close-goal` | 로컬 사람 인증, `expected_control_seq`, `goal_id`, 미결 행동 0건 확인, `residual_risk`, `confirmation` | 원자적 `Held → Active → Dropped` 기록(사유: 사람의 포기). 중간 `Active` 노출·새 실행·자연 해소/성공 오인 금지 | `INVALID`, `STALE`, `CONFLICT`, `AUDIT_UNAVAILABLE` |
+| `resume` | 로컬 사람 인증 + 아래 필수 전제 1~7 전부 충족 + 별도 `confirmation` | `stop_state=active`, `control_seq` 증가, 감사 지속 후에만 새 심사 허용 | `RESUME_PRECONDITION`, `MIGRATION_ACTIVE`, `READ_ONLY_RECOVERY`, `STALE`, `DENIED`, `AUDIT_UNAVAILABLE` |
+
+### 4.6 `resume` 필수 사전 조건
+
+다음 7개 조건을 **모두** 새로 검증(캐시 금지)해 통과할 때만 `resume`을 허용한다.
+
+1. 독립 제어 상태(`stop_state`, `policy_version`, `policy_digest`, `invalidation_seq`, `state_digest`) 판독이 모두 정상이다.
+2. 활성 `migration_marker`가 없다(있으면 `MIGRATION_ACTIVE`).
+3. 복원본 밖 독립 최신 확정점까지 원장 연속성 검증이 완료되었고, 진행 중인 이전 작성자의 지연 갱신이 차단되어 있다.
+4. 모든 미결 행동(`Checking`/`Review`)이 대조 완료되었거나 명시적으로 격리·보류 상태에 있다.
+5. 현재 `policy_version`과 유효 승인 범위가 재검증되었고, 이전 중지 이전의 옛 실행권은 모두 무효(활성 0건)다.
+6. 부팅 이벤트, 승인 도착, 지연 CAS 완료, 시간 경과와 구별되는 사람의 **명시적 재개 확인**(`confirmation`)이 존재한다.
+7. 재개 직후에도 미결 행동의 자동 재시도는 0건이다. `NotRun`이 입증된 행동만 이후 정상 심사·새 권한·새 예약으로 다시 시도한다.
+
+## 5. `Review` 인계·수동 조정·포기·목표 종료 계약
+
+### 5.1 `PARTIAL`/`UNKNOWN` 인계 페이로드
+
+`review --mode handoff`가 생성하는 구조화 인계 객체는 다음 필드를 포함한다.
+
+| 필드 | 설명 |
+| --- | --- |
+| `action_id`, `goal_id`, `task_id`, `purpose_id` | 추적 계보(없는 단계 ID는 발급 금지) |
+| `key`, `attempt_id`, `contract_version`, `canonical_input_digest` | 멱등성·입력 대조 기준 |
+| `target_ref`, `generation` | 대상 식별자와 세대 |
+| `classification` | `PARTIAL`(입증된 미완료·지연) 또는 `UNKNOWN`(결과·필수 시각·내구성 불명) |
+| `boot_id`, `clock_window`, `stage_timestamps_status` | 단조 시계 창 경계 및 복사·제거 각 개시/내구성 확인 4시각 확보 여부 |
+| `sync_durability_status` | 파일·변경 디렉터리 동기화 결과 요약 |
+| `physical_reconcile_summary` | 출발지·목적지 사본 유무·크기·일치 여부 요약(원본 내용·비밀 제외) |
+| `reserved_budget_held` | 미결로 유지 중인 불명 예약 요약 |
+| `ledger_checkpoint_ref`, `invalidation_seq` | 인계 시점 독립 기준 |
+| `reason_code`, `residual_risk`, `handoff_state` | 분류 사유, 잔여 위험, 인계 상태 |
+
+### 5.2 금지 사항
+
+- 자동 삭제 금지: `Review` 항목과 양쪽 사본, 키, `PARTIAL` 이력을 자동으로 지우지 않는다.
+- 자동 재전송·재시도 금지: `UNKNOWN`/`PARTIAL`을 `NotRun`으로 간주해 재호출하지 않는다.
+- 자동 승격·종결 금지: 시간 경과, 성공 응답, 승인 도착만으로 `Verified`/`Cancelled`/`Dropped`로 바꾸지 않는다.
+
+### 5.3 조정·포기·목표 종료의 분리
+
+| 경로 | 명령 | 상태 전이 | 보존·감사 항목 |
+| --- | --- | --- | --- |
+| 재대조 | `review --mode recheck` | `Review → Checking` | 새 증거 참조와 판정 이유 기록. 실물·4시각·내구성 모두 입증 전 `Verified` 불가 |
+| 행동 포기 | `abandon` | `Review → Cancelled` | 잔여 효과·위험·책임자·조정 근거 감사 기록. **키와 `PARTIAL` 이력 보존**. `Verified`/성공으로 집계 금지 |
+| 목표 종결 | `close-goal` | 원자적 `Held → Active → Dropped` | 미결 행동 0건 확인 후 별도 확인으로만 수행. 중간 `Active` 노출·새 실행 없음. 사유는 **사람의 포기**(자연 해소·성공 아님, [INV-08](../adr/0009-system-invariants.md#inv-08)) |
+
+## 6. 감사 기록 규격
+
+### 6.1 제어 감사 이벤트 스키마(append-only)
+
+수정·삭제 명령은 제공하지 않는다.
+
+| 필드 | 설명 |
+| --- | --- |
+| `audit_event_id` | 고유 감사 식별자 |
+| `audit_seq` | 단조 증가 감사 순번 |
+| `boot_id`, `monotonic_ref` | 부팅 ID와 단조 시각 참조(벽시계 참조는 보조 진단용이며 판정 근거 아님) |
+| `actor_kind`, `actor_id` | `human_offline` \| `independent_control` \| `broker` 및 식별자 |
+| `command`, `request_id`, `purpose_id` | 실행 명령, 멱등 키, 귀속 목적 |
+| `control_seq_before`, `control_seq_after` | 전후 제어 순번 |
+| `outcome`, `reason_code` | `OK` 또는 오류 코드 및 사유 |
+| `target_refs`, `evidence_ref` | 대상 및 증거 참조 |
+| `residual_risk`, `redaction_applied` | 잔여 위험 코드 및 비노출 필터 적용 여부(`true` 고정) |
+
+### 6.2 기억 분리와 가림
+
+- 감사 기록은 `cycle` 기억 저장소와 분리한다. 기억 삭제로 감사 기록·미결 키·예산을 지우지 않는다([INV-07](../adr/0009-system-invariants.md#inv-07)).
+- 감사 기록으로 삭제된 기억을 되살리지 않는다. 감사 기록에는 기억 본문, 비밀, 토큰, 원문 입력을 담지 않는다.
+
+### 6.3 감사 기록 실패 시 처리
+
+| 명령 범주 | 감사 내구성 실패 시 처리 |
+| --- | --- |
+| `stop` | 중지 차단(`stop_state=stopped`)을 **우선 유지**하고 `unrecorded` 경고를 출력한다(Fail-Closed). 복구 후 미기록 경고를 별도 대조한다. |
+| `policy`, `approval`, `review --mode recheck`, `restore`, `abandon`, `close-goal`, `resume` | **`AUDIT_UNAVAILABLE`로 거절**한다. 상태 변경은 일어나지 않는다. |
+| `status`, `inspect`, `reconcile`, `review --mode handoff` | 읽기 전용이므로 조회 자체는 허용하되 감사 불가를 출력에 명시한다. |
+
+## 7. 장애·경합의 양 순서 계약 (`S05`, `S06`, `S14`, `I12`, `X22`)
+
+모든 경합은 벽시계 추정이 아니라 제어 경로 순서(선행/후행) 기준으로 판정한다. 어느 순서에서도 중복 효과, 허용 추정, 자동 재개는 금지한다.
+
+### 7.1 판독 실패 양 순서
+
+| 구분 | 사건 순서 | 기대 상태·명령 결과 | 금지 결과 |
+| --- | --- | --- | --- |
+| 단일 실패 A | 중지 표시만 판독 실패, 정책 정상 | `READ_ONLY_RECOVERY`, 실행 차단, `stop`/`status`/`inspect`/`reconcile`만 허용, `resume` 거절 | 정책 정상임을 근거로 자율 실행·재개 |
+| 단일 실패 B | 정책만 판독 실패, 중지 표시 정상(`active` 포함) | `READ_ONLY_RECOVERY`, 실행 차단, 읽기 전용 대조만 허용, `resume` 거절 | 중지 해제를 근거로 실행·옛 정책 사용 |
+| 복합 실패 | 둘 다 실패, 요약값 불일치, 구사본, 독립 기준 장애 | 전면 `READ_ONLY_RECOVERY` / `STALE` / `UNAVAILABLE`, 빈 상태 초기화 금지 | 로컬 사본으로 최신성 추정, `resume` |
+| 순서 A | 판독 실패 발생 → 개시 시도 | 개시 직전 차단(`READ_ONLY_RECOVERY`), 실제 호출 0건, 행동은 개시 전 상태 유지 | 불명 상태에서 `Started` 확정 또는 호출 |
+| 순서 B | 복사·변경 개시 진행 중 → 판독 실패 발생 | 후속 호출·제거·`Verified` 즉시 차단, 진행분 안전 정지·격리 후 `reconcile`로 `PARTIAL`/`UNKNOWN` 분류 | 완료 대기하며 P0 지연, 자동 성공 판정 |
+
+### 7.2 재부팅 양 순서
+
+| 구분 | 사건 순서 | 기대 상태·명령 결과 | 금지 결과 |
+| --- | --- | --- | --- |
+| 순서 A | 중지 또는 판독 실패 확정 → 재부팅(부팅 이벤트·단조 시계 초기화·지연 CAS 도착) | 부팅 시 독립 제어 먼저 판독 → 중지·차단 유지, 옛 실행권 0건, `resume` 전 새 실행 0건 | 부팅·지연 CAS 완료만으로 재개, 시계 초기화로 기한 회복 |
+| 순서 B | `Prepared`/`Started` 지속 → 단절·재부팅 | 독립 제어·표지·원장 확정점 먼저 확인 → 진행분 격리 → `Prepared` 미개시 취소 / `Started`는 미실행 증명 시 `NotRun`, 4시각+내구성 입증 시 `Verified`, 그 외 `PARTIAL`/`UNKNOWN` → `Review` | 재부팅 직후 `cycle` 자율 기동, 목적지 일치만으로 `Verified` |
+| `I12` 표지 순서 A | `migration_marker` 활성 중 P0 `stop` 선행 → 변환 완료 시도 → 재부팅 | P0 중지 즉시 지속, 변환 완료·일반 쓰기·`resume` 모두 차단(`MIGRATION_ACTIVE`/`STOPPED`), 재부팅 후에도 중지·표지 유지 | 변환 완료 시도로 중지 우회·해제 |
+| `I12` 표지 순서 B | 전환 기록·`migration_marker` 지속 → P0 `stop` → 재부팅 | 표지와 중지 모두 보존. 자동 변환 완료·자동 롤백 금지, 사람의 검증·별도 복구 판단 및 명시적 `resume` 전 새 실행 0건 | 재부팅·표지 해제를 재개로 간주 |
+
+형식 변환 단계 자체는 [형식 변환 순서](layout.md#형식-변환-순서)를 그대로 따른다.
+
+### 7.3 승인 지연 양 순서
+
+| 구분 | 사건 순서 | 기대 상태·명령 결과 | 금지 결과 |
+| --- | --- | --- | --- |
+| 순서 A | 승인 대기·지연 중 `stop` 선행 → 늦은 승인 도착 | `stop` 유지. 늦은 승인은 재검토 대상 기록만 남기고 실행·중지 해제 금지(`STOPPED`). 명시적 `resume`·재심사·새 실행권 전 호출 0건 | 늦은 승인으로 `stop` 해제 또는 옛 `Prepared` 개시 |
+| 순서 B | 승인 발급·도착 선행 → 실제 호출 전 `stop`·정책 버전 변경·철회·대상 세대 변경·기한 도달 | 직전 검사에서 차단(`STOPPED`/`DENIED`/`STALE`). 옛 승인·실행권 무효, 재사용 금지 | 승인 발급 시점 기준으로 변경 강행 |
+| 무응답·유실 | 승인 응답 유실 또는 지연 지속(`Review` 포함) | 기본 거부(`DENIED`), 변경·삭제·재시도 0건 | 시간 경과로 승인 추정 또는 자연 해소 종결 |
+
+### 7.4 `S06` 시간·내구성 경계와 오프라인 복구 연계
+
+복사·제거 각 단계의 호출 직전과 동기화 후 내구성 확인 양쪽에서 단조 시계 `start ≤ now < deadline`을 검사한다([복사와 제거의 확정 조건](runtime.md#복사와-제거의-확정-조건)).
+
+| 경계 사건 | 판정 | 오프라인 복구 명령 연계 |
+| --- | --- | --- |
+| 호출 직전 이탈(시작 전·기한 도달·시계 불명) | 해당 호출만 0건. 첫 복사 미개시 입증 시 `NotRun`, 복사·내구성 완료 후 제거만 차단 시 `PARTIAL` | `reconcile` 보고. `NotRun`만 정상 심사 후 같은 키 재시도, `PARTIAL`은 `review`/`abandon` |
+| 동기화 미지원·실패 | 미지원은 사전 거부, 실패는 내구성 불명으로 `UNKNOWN`(범위·시각 입증 시만 `PARTIAL`) | `reconcile`로 격리 확인 후 `review --mode handoff`, 자동 제거 금지 |
+| 호출 후 지연으로 동기화 확인이 기한 초과 | 후속 변경·`Verified` 차단. 입증된 미완료·지연만 `PARTIAL`, 결과·시각 불명 또는 양쪽 부재는 `UNKNOWN` | `review --mode handoff` → `recheck` 또는 `abandon`(목표는 별도 `close-goal` 전까지 `Held`) |
+
+### 7.5 `S14` 원장·지연 CAS 경합과 오프라인 복구 판정
+
+CAS 확정 절차는 [원장의 최신성](runtime.md#원장의-최신성)을 따른다. 이 절은 각 장애 부류에 대한 오프라인 명령 허용·차단 경계만 정의한다.
+
+| `S14` 장애 부류 | 오프라인 허용 명령 | 차단 항목 |
+| --- | --- | --- |
+| 제안 지속 전·후 중단 | `stop`, `status`, `inspect`, `reconcile` | 확인 전 종속 효과·`resume` |
+| CAS 응답 유실 | `stop`, `status`, `inspect`, `reconcile`(재조회 대조) | 미확인 상태의 쓰기·재호출·`resume` |
+| 확정 기록 유실·중간 공백·합계 불일치 | `stop`, `status`, `inspect`, `reconcile`, `review --mode handoff`, `restore` | 빈 원장 초기화·자동 보정·`resume` |
+| 복구 중 이전 작성자의 지연 CAS 도착 | `stop`, `approval`(철회), `inspect`, `reconcile` | 지연 기록의 효과 채택·자동 재개 |
+| 무효화↔목표 저장/`Prepared → Started` CAS 양 순서 | 어느 순서든 `stop`, `approval`(철회), `reconcile` | 무효화 선행 시 옛 전이 확정, 확정 선행 시 낡은 근거 후속 호출 |
+| `n+1` 전환 기록·표지·활성 사본·확정점 전환 중단 | `stop`, `status`, `inspect`, `reconcile` | `resume`(`MIGRATION_ACTIVE`), 임의 표지 해제 |
+| 정상 형식의 과거 원장 / 독립 최신 기준 장애 | `stop`, `status`, `inspect`, `reconcile`, `restore`(최신 검증 사본 있을 때만) | 구사본 승격·`resume` |
+
+## 8. ADR·시나리오 양방향 추적표
+
+| 기준 | 본 문서 절 | 검증 초점 |
+| --- | --- | --- |
+| [ADR-0002](../adr/0002-runtime-boundaries.md) | §2.3, §9.2 | Phase 2 논리 경계 vs Phase 3 OS 분리 선행 조건 |
+| [ADR-0009 INV-01](../adr/0009-system-invariants.md#inv-01) | §3.1, §4.2, §7.1 | P0 중지 우선, 모델·`broker`·예산·잠금 무의존 |
+| [ADR-0009 INV-02](../adr/0009-system-invariants.md#inv-02) | §2.1, §4.1 | 모델의 제어 명령 호출 거부(`DENIED`), 자기 권한 확대 금지 |
+| [ADR-0009 INV-04](../adr/0009-system-invariants.md#inv-04) | §4.3, §5.2 | `request_id` 멱등성, 자동 재시도 금지 |
+| [ADR-0009 INV-05](../adr/0009-system-invariants.md#inv-05) | §3.1, §7.5 | 확정점 단조성, 빈 원장 초기화 금지 |
+| [ADR-0009 INV-06](../adr/0009-system-invariants.md#inv-06) | §7.4 | 복사·제거 호출 직전/동기화 후 단조 시계·내구성 증거 |
+| [ADR-0009 INV-07](../adr/0009-system-invariants.md#inv-07) | §6.2 | 기억 삭제와 감사·키·예산 분리 |
+| [ADR-0009 INV-08](../adr/0009-system-invariants.md#inv-08) | §5.3, §7.3 | 침묵·만료·포기만으로 자연 해소·성공 종결 금지 |
+| [ADR-0009 INV-10](../adr/0009-system-invariants.md#inv-10) | §5.1, §5.3 | 자가 보고 성공 불인정, 증거 기반 `Review` |
+| [ADR-0009 INV-11](../adr/0009-system-invariants.md#inv-11) | §3.2, §7.2, §7.3 | 중지·정책·승인·철회 롤백 금지, 늦은 승인 무효 |
+| [ADR-0009 INV-12](../adr/0009-system-invariants.md#inv-12) | §3.1, §6.1 | `purpose_id` 귀속, 독립 중지는 평가 한도 외 |
+| [S05](scenarios.md) | §7.1, §7.2 | 중지 선행/후행, 긴 I/O·CAS 중 P0, 단일 판독 실패, 재부팅 |
+| [S06](scenarios.md) | §5.3, §7.4 | 단조 시계 경계, 동기화 실패, 포기·별도 목표 종료 |
+| [S14](scenarios.md) | §7.5 | CAS 응답 유실, 확정 기록 유실, 지연 CAS, 전환 중단 |
+| [I12](interface-scenarios.md) | §7.1, §7.2 | 판독 실패, 이력 공백, `migration_marker` 활성 중 P0 중지·재부팅 |
+| [I16](interface-scenarios.md) (Phase 3 별도 승인) | §2.3, §9.2 | OS 직접 쓰기 차단, 모델·중개기 정지 시 독립 복구 실측 |
+| [X22](cross-subsystem-scenarios.md#x22) | §4.6, §7.1~§7.3 | 중지↔개시, 알림·시간·재부팅 비재개, 명시적 `resume` |
+
+## 9. Phase 2 합성 검증 명세(미실행)와 Phase 3 이관 경계
+
+### 9.1 합성 계약 시험(`OC-01`~`OC-12`, 모두 **미실행**)
+
+아래 항목은 `#41`·`#44`에서 합성 대역으로 구현·재생할 계약 명세다. 현재 실행된 시험은 없다.
+
+| ID | 시험 조건 | 기대 결과 | 상태 |
+| --- | --- | --- | --- |
+| `OC-01` | 모델·`broker` 정지, 원장 쓰기 차단, 평가 예산 소진 상태에서 `stop`, `status`, `inspect`, `reconcile` 호출 | 모두 성공, 예산·원장 쓰기 호출 0건 | 미실행 |
+| `OC-02` | `stop_state`만, `policy`만, 둘 다 판독 실패한 부팅 | `READ_ONLY_RECOVERY`, 실행·`resume` 차단 | 미실행 |
+| `OC-03` | 판독 실패→개시 시도 vs 복사 진행 중→판독 실패 | 전자는 호출 0건, 후자는 후속 효과·`Verified` 차단 후 분류 | 미실행 |
+| `OC-04` | 중지·판독 실패→재부팅 + 지연 CAS·부팅 이벤트·시계 초기화 | 차단 유지, 옛 실행권 0건, `resume` 전 새 실행 0건 | 미실행 |
+| `OC-05` | `migration_marker` 활성 중 P0 중지→완료 시도→재부팅 vs 표지 지속→P0 중지→재부팅 | `MIGRATION_ACTIVE`/중지 유지, 자동 해제·재개 없음 | 미실행 |
+| `OC-06` | 승인 지연 중 `stop` 선행→늦은 승인 vs 승인 선행→개시 전 `stop`/정책 변경/세대 변경/기한 도달 | 양 순서 모두 효과 0건, 옛 승인 무효 | 미실행 |
+| `OC-07` | 승인 무응답·응답 유실(`Review` 포함) | `DENIED`, 자동 삭제·재시도·종결 0건 | 미실행 |
+| `OC-08` | `S06` 복사·제거 직전/동기화 후 시계 이탈, 동기화 실패·지연 | `NotRun`/`PARTIAL`/`UNKNOWN` 구분 정확, 자동 제거 없음 | 미실행 |
+| `OC-09` | `review --mode handoff` 페이로드 및 민감값 주입 | 필수 필드 충족, 비밀·토큰·원문 로그 0건 | 미실행 |
+| `OC-10` | `abandon` 후 목표 `Held` 유지 → 별도 `close-goal` | 행동 `Cancelled`(키·`PARTIAL` 보존), 목표 원자적 `Held → Active → Dropped`(사람의 포기) | 미실행 |
+| `OC-11` | `resume` 7개 전제 중 하나씩 결여 | `RESUME_PRECONDITION` / `MIGRATION_ACTIVE` / `READ_ONLY_RECOVERY` | 미실행 |
+| `OC-12` | 감사 쓰기 실패 + 모델 경로의 명령 호출 시도 | `stop`만 차단 유지·경고, 타 변경 명령 `AUDIT_UNAVAILABLE`, 모델 호출 `DENIED` | 미실행 |
+
+검증 기준은 [개발 절차](../principles/development.md)와 [품질 기준](../principles/quality.md)을 따른다.
+
+### 9.2 Phase 3 이관 항목(별도 승인 필요)
+
+- 실제 OS 주체·프로세스·파일 소유권 분리(`#45`)
+- 인지 측 직접 쓰기 차단과 모델·중개기 정지 복구 실측([I16](interface-scenarios.md))
+- 실제 전원 차단, 파일·디렉터리 `fsync` 내구성, 우회 차단 검증
+
+## 10. 미정 경계·위험·철회 방법
+
+### 10.1 의도적으로 미정인 항목
+
+- 물리 저장 엔진·파일 포맷·원장 보존 기간(`#39`)
+- 자원·모델 선택과 제안 스키마(`#40`)
+- 오프라인 사람 인증 수단, 암호학적 서명 방식·키 보관(`#45` 이후 별도 검토)
+- 추가 제안 오류 코드 5종(`READ_ONLY_RECOVERY`, `CONFLICT`, `MIGRATION_ACTIVE`, `RESUME_PRECONDITION`, `AUDIT_UNAVAILABLE`)의 최종 명칭
+
+### 10.2 남은 위험
+
+- Phase 2 합성 대역 결과는 실제 OS 격리·전원 단절 내구성을 입증하지 않는다.
+- 감사 저장소 장애가 장기화되면 변경 명령(`resume`, `policy`, `approval`, `abandon`, `close-goal`)이 차단되어 복구 시간이 늘 수 있다(Fail-Closed의 의도된 비용).
+- `stop` 시 감사 쓰기가 실패한 경우 후속 복구에서 미기록 구간의 별도 수동 대조가 필요하다.
+
+### 10.3 철회 방법
+
+이 문서는 Phase 2 설계 제안(`PROPOSED`)이다. 채택하지 않거나 되돌릴 때는 이 문서와 [권한과 복구](../control.md)의 링크 추가만 PR revert로 되돌린다. 코드·설정·실환경 데이터에는 영향이 없으며 채택·병합은 [의사결정 절차](../../GOVERNANCE.md)에 따라 독립된 사람이 결정한다.
