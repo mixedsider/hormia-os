@@ -1,0 +1,35 @@
+name: Documentation Quality
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  docs-quality:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the immutable PR merge commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the checked-out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Run document quality tests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python3 -m unittest discover -s tests/docs-quality -v
+      - name: Check Markdown whitespace, relative paths, and README navigation
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          result=0
+          python3 scripts/check-docs/check.py whitespace "$BASE_SHA" || result=1
+          python3 scripts/check-docs/check.py links || result=1
+          python3 scripts/check-docs/check.py readmes || result=1
+          exit "$result"
