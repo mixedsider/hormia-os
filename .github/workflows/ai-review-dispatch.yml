@@ -1,0 +1,23 @@
+name: AI review dispatch
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: >-
+      github.repository_id == '1514833805' &&
+      github.run_attempt == '1' &&
+      github.event.repository.private == false &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.draft == false
+    name: hormia-ai-review ${{ github.event.pull_request.number }} ${{ github.event.action }} ${{ github.event.pull_request.base.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Signal review
+        run: 'true'
