@@ -88,7 +88,7 @@
 | 삭제 범위가 미결 복구 증거와 겹침 | 원장 미결 보존 | 즉시 검색·문맥·파생 차단 | 키·예약·시각 증거 보존, `ledger_quarantine_marker` 기록 | `ConflictHandoff`, `deletion_complete: false` | `M13`, `X05` |
 | 망각 항목 포함 색인 재생성 / 원장으로 요약 재작성 시도 | 독립 `BlockSnapshot` | `Tombstone`·`Revocation` 우선 필터링, 삭제 계보 복원 금지 | 종결 판정 불변 | 망각만으로 삭제 완료 금지 | `M11`, `S13` |
 | 미폐기 과거 백업·스냅샷 잔존 | 격리 목록 | 논리 차단 유지, 자동 복원 금지 | 원장 복원본도 동일 격리 대조 | `residual_pending`, 물리 파기 미선언 | `X06` |
-| P0 중지 중 삭제·복원 요청 | P0 우선([`INV-01`](../adr/0009-system-invariants.md#inv-01)) | 독립 차단·격리 표지 기록은 허용. 자율 통합·색인 재구축·전환 금지 | 읽기 전용 대조·복구 완료 후에도 중지 유지. 최종 해제 전 새 `stop` 확정 시 `control_seq`(및 별도 `stop_generation`이 있으면 그 값)가 증가하므로 복구 기록 보존·중지 유지·현재 값에 결속된 별도 승인(`expected_control_seq` 일치) 및 명시적 `resume` 최종 검증 필수 | 복구 완료와 `resume` 분리 | `S05`, `X22` |
+| P0 중지 중 삭제·복원 요청 | P0 우선([`INV-01`](../adr/0009-system-invariants.md#inv-01)) | 독립 차단·격리 표지 기록은 허용. 자율 통합·색인 재구축·전환 금지 | 읽기 전용 대조·복구 완료 후에도 중지 유지. 사람의 재개 승인 자체를 `(control_seq, stop_generation)` 쌍에 결속하고 **승인 결속 쌍·요청 `(expected_control_seq, expected_stop_generation)`·현재값** 모두를 동일 CAS에서 대조. 새 `stop` 확정(`(C+1, S+1)`)뿐 아니라 다른 제어 변경(`(C, S) → (C+1, S)`)에서도 옛 `(C, S)` 승인 사용 금지(`STALE`가 `CONFLICT`보다 우선, 감사 결속 `bound` 전 `active` 비노출) | 복구 완료와 `resume` 분리 | `S05`, `X22` |
 
 ### 6.2 내용 없는 인계·잔존 기록 합성 예시
 
@@ -192,7 +192,7 @@
 | `M15` | 원장-기억 불일치(기억 누락 / 기억만 성공 / 시각 누락) | 6.1 | 기억으로 성공 보충 금지, 불일치 시 `Checking → Review`, 재호출 0 | 합성 대역 미구현 |
 | `X03` | 발송 후 구백업 원장 복원 | 6.1 | 구사본 격리, 미결 키·불명 예약 보존, 재전송 0 | 합성 대역 미구현 |
 | `X06` | 삭제 원장·백업 잔존·새 ID 재반입 | 3, 6.1, 6.2, 6.3, 7 | 독립 `block_seq`(`invalidation_seq`와 동일 기준) 선적용 및 `(confirmed_seq, confirmed_digest)`+`block_seq` 동일 확정 CAS 양 순서(`N+1` 선행 시 낡은 쓰기 0·확정점 불변·성공 응답 금지 / CAS 선행 시 확정 보존·후속 낡은 효과 차단), 명시적 실패 사례(`N` 확인→`N+1` 확정→구 원장만 CAS 성공) 배제, 새 ID 재반입 차단, `backup_residual_record` `residual_pending` 미결 표기 | 물리 백업 소거 미검증 |
-| `X22` | P0 중지↔개시·판독 실패·명시적 재개 | 6.1 | P0 중 자율 통합·복원 전환 차단, 복구 완료와 `resume` 분리, `control_seq`/`expected_control_seq`(및 별도 `stop_generation`) 현재값 결속 승인·명시적 `resume` 최종 검증 필수 | 실제 OS 독립 중지 미검증 |
+| `X22` | P0 중지↔개시·판독 실패·명시적 재개 | 6.1 | P0 중 자율 통합·복원 전환 차단, 복구 완료와 `resume` 분리, 사람의 재개 승인 자체가 결속된 `(control_seq, stop_generation)` 쌍·요청 `(expected_control_seq, expected_stop_generation)`·현재값 동일 CAS 검증(`(C, S)→(C+1, S)` 옛 승인 사용 금지), 감사 결속(`bound` 전 `active` 비노출)·`STALE`/`CONFLICT` 우선순위·명시적 `resume` 최종 검증 필수 | 실제 OS 독립 중지 미검증 |
 
 ### ADR 매핑
 
