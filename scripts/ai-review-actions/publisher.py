@@ -17,8 +17,8 @@ sys.path[:0] = [str(HERE), str(ENGINE), str(HERE.parent / "agent-policy")]
 from github_api import GitHub, number, require, sha
 from reservation import confirm, reserve
 from review_input import assemble
-from review_protocol import (DIAGNOSTIC_CODES, HTTP_STATUSES, ReviewError, encode, render,
-                             strict_json, validate_findings)
+from review_protocol import (DIAGNOSTIC_CODES, HTTP_STATUSES, INVALID_RESPONSE_REASONS,
+                             ReviewError, encode, render, strict_json, validate_findings)
 from snapshot import build
 from source import LABEL, MARKER, bot, context, verify
 
@@ -73,6 +73,10 @@ def failure_label(result):
         return "PROCESS_ERROR"
     if result.keys() == {"code"}:
         return code
+    reason = result.get("reason")
+    if (code == "INVALID_RESPONSE" and result.keys() == {"code", "reason"}
+            and type(reason) is str and reason in INVALID_RESPONSE_REASONS):
+        return f"INVALID_RESPONSE:{reason}"
     status = result.get("http_status")
     if (code == "HTTP_ERROR" and result.keys() == {"code", "http_status"}
             and type(status) is int and status in HTTP_STATUSES):

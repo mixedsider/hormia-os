@@ -32,12 +32,18 @@ ERRORS = {
 }
 DIAGNOSTIC_CODES = ERRORS | {"INVALID_SCHEMA", "PROVIDER_ERROR"}
 HTTP_STATUSES = (400, 401, 402, 403, 408, 429, 502, 503)
+INVALID_RESPONSE_REASONS = frozenset({
+    "HTTP_MEDIA_TYPE", "HTTP_ENCODING", "HTTP_FRAMING", "HTTP_BODY_LENGTH",
+    "ENVELOPE_JSON", "ENVELOPE_SHAPE", "CHOICES_SHAPE", "CHOICE_SHAPE",
+    "FINISH_LENGTH", "FINISH_FILTERED", "FINISH_TOOL", "FINISH_ERROR", "FINISH_UNKNOWN",
+    "NATIVE_FINISH_UNKNOWN", "MESSAGE_SHAPE", "MESSAGE_REFUSAL", "MESSAGE_TOOL", "MESSAGE_CONTENT",
+})
 
 
 class ReviewError(Exception):
     """Only a fixed code crosses an error boundary."""
 
-    def __init__(self, code, *, http_status=None):
+    def __init__(self, code, *, http_status=None, reason=None):
         if type(code) is not str or (code not in DIAGNOSTIC_CODES and code not in OUTCOMES):
             code = "INTERNAL_ERROR"
         self.code = "INVALID_RESPONSE" if code in ("INVALID_SCHEMA", "PROVIDER_ERROR") else code
@@ -45,6 +51,9 @@ class ReviewError(Exception):
         if (self.receipt is not None and code == "HTTP_ERROR" and type(http_status) is int
                 and http_status in HTTP_STATUSES):
             self.receipt["http_status"] = http_status
+        if (self.receipt is not None and code == "INVALID_RESPONSE" and type(reason) is str
+                and reason in INVALID_RESPONSE_REASONS):
+            self.receipt["reason"] = reason
 
 
 def _unique(pairs):

@@ -112,6 +112,34 @@ class RequestTests(ReviewCase):
 
 
 class ResponseTests(ReviewCase):
+    def test_documented_native_completed_with_normalized_stop(self):
+        reply = completion([])
+        reply["choices"][0].update(index=0, logprobs=None, native_finish_reason="completed")
+        status, result, connection = self.invoke(assembly(), reply)
+        connection.request.assert_called_once()
+        self.assertEqual((status, result["code"]), (0, "NO_FINDINGS"))
+
+    def test_native_completed_cannot_override_failure_signals(self):
+        for override in (
+            {"finish_reason": "length"}, {"finish_reason": "content_filter"},
+            {"finish_reason": "tool_calls"}, {"finish_reason": "error"},
+            {"finish_reason": CANARY}, {"finish_reason": None}, {"truncated": True},
+            {"error": {"code": 502, "message": CANARY}},
+        ):
+            with self.subTest(override=override):
+                reply = completion([])
+                reply["choices"][0].update(native_finish_reason="completed", **override)
+                self.rejected(reply)
+        for override in (
+            {"refusal": CANARY}, {"tool_calls": []}, {"function_call": {}},
+            {"content": encoded({CANARY: CANARY}).decode()},
+        ):
+            with self.subTest(override=override):
+                reply = completion([])
+                reply["choices"][0]["native_finish_reason"] = "completed"
+                reply["choices"][0]["message"].update(override)
+                self.rejected(reply)
+
     def test_http_errors_and_redirects_are_final_without_reading_the_body(self):
         for status in (201, 204, 301, 302, 303, 307, 308, 400, 401, 403, 429, 500, 503):
             with self.subTest(status=status):
