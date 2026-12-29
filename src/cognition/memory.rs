@@ -441,6 +441,11 @@ pub struct MemoryRecord {
 pub enum LineageBinding {
     /// Explicitly confirms no memory record was consulted.
     Empty,
+    /// Explicitly confirms no memory record was included while retaining query scope and verified `BlockSeq`.
+    EmptyScoped {
+        scope: MemoryScope,
+        block_seq: BlockSeq,
+    },
     /// Lineage was truncated, omitted, or unknown. Must block use.
     Missing,
     /// Complete binding to exact revisions, full origin lineage, scope, and verified `BlockSeq`.
@@ -913,6 +918,7 @@ pub enum ContextError {
         required_tokens: u64,
         available_tokens: u64,
     },
+    MissingMandatoryEvidence,
     ClockInvalid,
 }
 
@@ -1278,11 +1284,20 @@ fn linked_counterexamples(record: &MemoryRecord) -> BTreeSet<RecordRef> {
     out
 }
 
+struct GroundedNodeInfo {
+    anc_refs: BTreeSet<RecordRef>,
+    eff_scope: MemoryScope,
+    eff_lineage: BTreeSet<LineageKey>,
+}
+
 /// Compute the subset of `candidates` whose transitive parent graph (via [`direct_parents`])
-/// is completely contained within `candidates` and acyclic (Kahn's topological peeling).
-fn compute_grounded_acyclic(
+/// is completely contained within `candidates`, acyclic, free of disjoint parent scopes or
+/// scope escalation, and unblocked under the full inherited ancestor lineage and common scope.
+fn compute_grounded_graph(
     candidates: &BTreeMap<RecordRef, &MemoryRecord>,
-) -> BTreeSet<RecordRef> {
+    blocks: &BlockSnapshot,
+    request_scope: Option<&MemoryScope>,
+) -> BTreeMap<RecordRef, GroundedNodeInfo> {
     let mut in_degree: BTreeMap<RecordRef, usize> = BTreeMap::new();
     let mut children_map: BTreeMap<RecordRef, BTreeSet<RecordRef>> = BTreeMap::new();
     let mut queue: Vec<RecordRef> = Vec::new();
@@ -1303,11 +1318,83 @@ fn compute_grounded_acyclic(
         }
     }
 
-    let mut grounded: BTreeSet<RecordRef> = BTreeSet::new();
+    let mut grounded: BTreeMap<RecordRef, GroundedNodeInfo> = BTreeMap::new();
     while let Some(node) = queue.pop() {
-        if !grounded.insert(node) {
+        if grounded.contains_key(&node) {
             continue;
         }
+        let Some(&record) = candidates.get(&node) else {
+            continue;
+        };
+        if record.scope.use_modes.is_empty() {
+            continue;
+        }
+        let parents = direct_parents(record);
+        let mut anc_refs = BTreeSet::new();
+        let mut eff_lineage = effective_lineage(&record.lineage, record.obs_key);
+        let mut p_iter = parents.iter();
+        let eff_scope = if let Some(first_p) = p_iter.next() {
+            let Some(first_info) = grounded.get(first_p) else {
+                continue;
+            };
+            let mut parent_common = first_info.eff_scope.clone();
+            let mut scope_ok = true;
+            for p in p_iter {
+                let Some(p_info) = grounded.get(p) else {
+                    scope_ok = false;
+                    break;
+                };
+                let Some(next) = parent_common.intersect(&p_info.eff_scope) else {
+                    scope_ok = false;
+                    break;
+                };
+                parent_common = next;
+            }
+            if !scope_ok {
+                continue;
+            }
+            if parent_common.intersect(&record.scope).as_ref() != Some(&record.scope) {
+                continue;
+            }
+            for p in &parents {
+                let p_info = &grounded[p];
+                anc_refs.insert(*p);
+                anc_refs.extend(p_info.anc_refs.iter().copied());
+                eff_lineage.extend(p_info.eff_lineage.iter().copied());
+            }
+            record.scope.clone()
+        } else {
+            record.scope.clone()
+        };
+
+        let check_scope = match request_scope {
+            Some(req_sc) => {
+                let Some(cs) = eff_scope.intersect(req_sc) else {
+                    continue;
+                };
+                cs
+            }
+            None => eff_scope.clone(),
+        };
+        if blocks
+            .faulted_scopes
+            .iter()
+            .any(|m| m.matches(&check_scope))
+        {
+            continue;
+        }
+        if check_record_blocked(blocks, node, &check_scope, &eff_lineage).is_err() {
+            continue;
+        }
+
+        grounded.insert(
+            node,
+            GroundedNodeInfo {
+                anc_refs,
+                eff_scope,
+                eff_lineage,
+            },
+        );
         if let Some(children) = children_map.get(&node) {
             for &child in children {
                 if let Some(deg) = in_degree.get_mut(&child) {
@@ -1322,9 +1409,14 @@ fn compute_grounded_acyclic(
     grounded
 }
 
-fn retain_grounded_acyclic(eligible_map: &mut BTreeMap<RecordRef, &MemoryRecord>) {
-    let grounded = compute_grounded_acyclic(eligible_map);
-    eligible_map.retain(|r, _| grounded.contains(r));
+fn retain_grounded_graph(
+    eligible_map: &mut BTreeMap<RecordRef, &MemoryRecord>,
+    blocks: &BlockSnapshot,
+    request_scope: Option<&MemoryScope>,
+) -> BTreeMap<RecordRef, GroundedNodeInfo> {
+    let grounded = compute_grounded_graph(eligible_map, blocks, request_scope);
+    eligible_map.retain(|r, _| grounded.contains_key(r));
+    grounded
 }
 
 fn collect_store_reverse_edges(
@@ -1332,6 +1424,9 @@ fn collect_store_reverse_edges(
 ) -> BTreeMap<RecordRef, BTreeSet<RecordRef>> {
     let mut edges: BTreeMap<RecordRef, BTreeSet<RecordRef>> = BTreeMap::new();
     for (&child_ref, record) in store {
+        if check_store_entry_ref(child_ref, record).is_err() {
+            continue;
+        }
         for parent in &record.derived_inputs {
             edges.entry(*parent).or_default().insert(child_ref);
         }
@@ -1379,6 +1474,68 @@ struct AncestorCtx<'a> {
     now: Option<Instant>,
 }
 
+fn record_ref_of(record: &MemoryRecord) -> RecordRef {
+    RecordRef {
+        memory_id: record.memory_id,
+        revision: record.revision,
+    }
+}
+
+fn check_store_entry_ref(expected: RecordRef, record: &MemoryRecord) -> Result<(), MemoryError> {
+    let actual = record_ref_of(record);
+    if actual.memory_id != expected.memory_id {
+        return Err(MemoryError::IncompleteLineage);
+    }
+    if actual.revision != expected.revision {
+        return Err(MemoryError::RevisionSubstitution {
+            expected: expected.revision,
+            actual: actual.revision,
+        });
+    }
+    Ok(())
+}
+
+fn collect_and_check_ancestors(
+    roots: &[RecordRef],
+    ctx: &AncestorCtx<'_>,
+    initial_visiting: &BTreeSet<RecordRef>,
+    summary: &mut AncestorSummary,
+) -> Result<(), MemoryError> {
+    let mut visiting = initial_visiting.clone();
+    let mut visited = BTreeSet::new();
+    for &root in roots {
+        visit_ancestors(root, ctx, &mut visiting, &mut visited, summary)?;
+    }
+    let narrow = summary
+        .narrow_scope
+        .as_ref()
+        .ok_or(MemoryError::IncompleteLineage)?;
+    let common_scope = match ctx.effective_scope {
+        Some(req_scope) => narrow
+            .intersect(req_scope)
+            .ok_or(MemoryError::EmptyScopeIntersection)?,
+        None => narrow.clone(),
+    };
+    if ctx
+        .blocks
+        .faulted_scopes
+        .iter()
+        .any(|mask| mask.matches(&common_scope))
+    {
+        return Err(MemoryError::ScopeFaultBlocked);
+    }
+    for &anc_ref in &summary.all_refs {
+        let record = ctx
+            .store
+            .get(&anc_ref)
+            .ok_or(MemoryError::MissingLineageParent)?;
+        check_store_entry_ref(anc_ref, record)?;
+        let eff_lineage = effective_lineage(&record.lineage, record.obs_key);
+        check_record_blocked(ctx.blocks, anc_ref, &common_scope, &eff_lineage)?;
+    }
+    Ok(())
+}
+
 fn visit_ancestors(
     node_ref: RecordRef,
     ctx: &AncestorCtx<'_>,
@@ -1396,6 +1553,7 @@ fn visit_ancestors(
         .store
         .get(&node_ref)
         .ok_or(MemoryError::MissingLineageParent)?;
+    check_store_entry_ref(node_ref, record)?;
     if record.schema_version != MEMORY_SCHEMA_VERSION {
         return Err(MemoryError::UnsupportedSchema);
     }
@@ -1409,29 +1567,19 @@ fn visit_ancestors(
     {
         return Err(MemoryError::InvalidTaskChain);
     }
-    let check_scope = match ctx.effective_scope {
-        Some(req_scope) => record
+    if let Some(req_scope) = ctx.effective_scope {
+        record
             .scope
             .intersect(req_scope)
-            .ok_or(MemoryError::EmptyScopeIntersection)?,
-        None => record.scope.clone(),
-    };
-    if ctx
-        .blocks
-        .faulted_scopes
-        .iter()
-        .any(|mask| mask.matches(&check_scope))
-    {
-        return Err(MemoryError::ScopeFaultBlocked);
+            .ok_or(MemoryError::EmptyScopeIntersection)?;
     }
-    let eff_lineage = effective_lineage(&record.lineage, record.obs_key);
-    check_record_blocked(ctx.blocks, node_ref, &check_scope, &eff_lineage)?;
     if matches!(
         record.status,
         MemoryStatus::Unconfirmed | MemoryStatus::Refuted
     ) {
         return Err(MemoryError::UnusableParentStatus);
     }
+    let eff_lineage = effective_lineage(&record.lineage, record.obs_key);
     visiting.insert(node_ref);
     summary.all_refs.insert(node_ref);
     summary.full_lineage.extend(eff_lineage);
@@ -1474,17 +1622,37 @@ fn check_present_ancestors_unblocked(
     store: &BTreeMap<RecordRef, MemoryRecord>,
     blocks: &BlockSnapshot,
 ) -> Result<BTreeSet<LineageKey>, MemoryError> {
+    let cur_ref = record_ref_of(cur);
     let mut visited = BTreeSet::new();
     let mut stack: Vec<RecordRef> = direct_parents(cur).into_iter().collect();
+    let mut present_ancs: Vec<(RecordRef, &MemoryRecord)> = Vec::new();
     let mut ancestor_lineage = BTreeSet::new();
+    let mut common_anc_scope: Option<MemoryScope> = None;
 
     while let Some(anc_ref) = stack.pop() {
+        if anc_ref == cur_ref {
+            return Err(MemoryError::LineageCycle);
+        }
         if !visited.insert(anc_ref) {
             continue;
         }
         let Some(anc) = store.get(&anc_ref) else {
             continue;
         };
+        check_store_entry_ref(anc_ref, anc)?;
+        if anc.schema_version != MEMORY_SCHEMA_VERSION {
+            return Err(MemoryError::UnsupportedSchema);
+        }
+        if anc.lineage.is_empty() {
+            return Err(MemoryError::IncompleteLineage);
+        }
+        if anc
+            .task_chain
+            .as_ref()
+            .is_some_and(|chain| !chain.is_valid())
+        {
+            return Err(MemoryError::InvalidTaskChain);
+        }
         if anc.scope.use_modes.is_empty() {
             return Err(MemoryError::EmptyScope);
         }
@@ -1494,21 +1662,32 @@ fn check_present_ancestors_unblocked(
         ) {
             return Err(MemoryError::UnusableParentStatus);
         }
-        let check_scope = anc
-            .scope
-            .intersect(&cur.scope)
-            .ok_or(MemoryError::EmptyScopeIntersection)?;
+        common_anc_scope = Some(match common_anc_scope {
+            None => anc.scope.clone(),
+            Some(acc) => acc
+                .intersect(&anc.scope)
+                .ok_or(MemoryError::EmptyScopeIntersection)?,
+        });
+        present_ancs.push((anc_ref, anc));
+        stack.extend(direct_parents(anc));
+    }
+
+    if let Some(common) = common_anc_scope {
+        if common.intersect(&cur.scope).as_ref() != Some(&cur.scope) {
+            return Err(MemoryError::EmptyScopeIntersection);
+        }
         if blocks
             .faulted_scopes
             .iter()
-            .any(|mask| mask.matches(&check_scope))
+            .any(|mask| mask.matches(&cur.scope))
         {
             return Err(MemoryError::ScopeFaultBlocked);
         }
-        let anc_eff_lineage = effective_lineage(&anc.lineage, anc.obs_key);
-        check_record_blocked(blocks, anc_ref, &check_scope, &anc_eff_lineage)?;
-        ancestor_lineage.extend(anc_eff_lineage);
-        stack.extend(direct_parents(anc));
+        for (anc_ref, anc) in present_ancs {
+            let anc_eff_lineage = effective_lineage(&anc.lineage, anc.obs_key);
+            check_record_blocked(blocks, anc_ref, &cur.scope, &anc_eff_lineage)?;
+            ancestor_lineage.extend(anc_eff_lineage);
+        }
     }
 
     Ok(ancestor_lineage)
@@ -1526,6 +1705,7 @@ fn check_ancestors_fresh(
         let record = store
             .get(rec_ref)
             .ok_or(MemoryError::MissingLineageParent)?;
+        check_store_entry_ref(*rec_ref, record)?;
         if !is_fresh_at(
             record.observed_at,
             record.valid_until,
@@ -2002,6 +2182,19 @@ pub fn verify_lineage_completeness(
             validate_block_snapshot(blocks, None, None)?;
             Ok(())
         }
+        LineageBinding::EmptyScoped { scope, block_seq } => {
+            if scope.use_modes.is_empty() {
+                return Err(MemoryError::IncompleteLineage);
+            }
+            validate_block_snapshot(blocks, Some(*block_seq), Some(scope))?;
+            if scope.target != expected_target {
+                return Err(MemoryError::EmptyScopeIntersection);
+            }
+            if max_revocation_seq(blocks, scope, &BTreeSet::new()).is_some() {
+                return Err(MemoryError::RevocationBlocked);
+            }
+            Ok(())
+        }
         LineageBinding::Missing => Err(MemoryError::IncompleteLineage),
         LineageBinding::Bound {
             revisions,
@@ -2030,12 +2223,9 @@ pub fn verify_lineage_completeness(
                 effective_scope: Some(scope),
                 now,
             };
-            let mut visiting = BTreeSet::new();
-            let mut visited = BTreeSet::new();
+            let roots: Vec<RecordRef> = revisions.iter().copied().collect();
             let mut summary = AncestorSummary::new();
-            for &rec_ref in revisions {
-                visit_ancestors(rec_ref, &ctx, &mut visiting, &mut visited, &mut summary)?;
-            }
+            collect_and_check_ancestors(&roots, &ctx, &BTreeSet::new(), &mut summary)?;
             check_ancestors_fresh(&summary.all_refs, store, now)?;
             let narrow = summary.narrow_scope.ok_or(MemoryError::IncompleteLineage)?;
             if narrow.intersect(scope).as_ref() != Some(scope) {
@@ -2092,16 +2282,9 @@ pub fn derive_record(
         effective_scope: spec.requested_scope.as_ref(),
         now,
     };
-    let mut visiting = BTreeSet::from([spec.new_ref]);
-    let mut visited = BTreeSet::new();
+    let initial_visiting = BTreeSet::from([spec.new_ref]);
     let mut summary = AncestorSummary::new();
-    for &parent_ref in &spec.parent_refs {
-        visit_ancestors(parent_ref, &ctx, &mut visiting, &mut visited, &mut summary)?;
-    }
-    // Check ID reuse after ancestor traversal so self-cycles still report `LineageCycle`.
-    if store.contains_key(&spec.new_ref) {
-        return Err(MemoryError::NonIncreasingRevision);
-    }
+    collect_and_check_ancestors(&spec.parent_refs, &ctx, &initial_visiting, &mut summary)?;
     if spec.status == MemoryStatus::Observed
         && summary.all_refs.iter().any(|anc_ref| {
             store
@@ -2152,7 +2335,7 @@ pub fn derive_record(
         })
         .collect();
 
-    Ok(MemoryRecord {
+    let candidate = MemoryRecord {
         schema_version: spec.schema_version,
         memory_id: spec.new_ref.memory_id,
         revision: spec.new_ref.revision,
@@ -2179,7 +2362,17 @@ pub fn derive_record(
         derived_inputs: unique_parents.into_iter().collect(),
         counterexample_refs: spec.counterexample_refs,
         forgotten: false,
-    })
+    };
+
+    if let Some(existing) = store.get(&spec.new_ref) {
+        check_store_entry_ref(spec.new_ref, existing)?;
+        if existing == &candidate {
+            return Ok(candidate);
+        }
+        return Err(MemoryError::NonIncreasingRevision);
+    }
+
+    Ok(candidate)
 }
 
 /// Execute an epistemic status transition without mutating [`BlockSeq`] (`M02`–`M06`).
@@ -2192,6 +2385,13 @@ pub fn transition_status(
     now: Option<Instant>,
 ) -> Result<TransitionOutcome, MemoryError> {
     if let Some(cur) = current {
+        let from_ref = record_ref_of(cur);
+        if let Some(stored_from) = store.get(&from_ref) {
+            check_store_entry_ref(from_ref, stored_from)?;
+            if stored_from != cur {
+                return Err(MemoryError::NonIncreasingRevision);
+            }
+        }
         if matches!(
             cur.status,
             MemoryStatus::Unconfirmed | MemoryStatus::Refuted
@@ -2243,11 +2443,12 @@ pub fn transition_status(
                 return Err(MemoryError::InvalidTaskChain);
             }
             validate_block_snapshot(blocks, None, Some(&record.scope))?;
-            let rec_ref = RecordRef {
-                memory_id: record.memory_id,
-                revision: record.revision,
-            };
-            let eff_lineage = effective_lineage(&record.lineage, record.obs_key);
+            let rec_ref = record_ref_of(&record);
+            let mut eff_lineage = effective_lineage(&record.lineage, record.obs_key);
+            if !direct_parents(&record).is_empty() {
+                let ancestor_lineage = check_present_ancestors_unblocked(&record, store, blocks)?;
+                eff_lineage.extend(ancestor_lineage);
+            }
             check_record_blocked(blocks, rec_ref, &record.scope, &eff_lineage)?;
             if now.is_none() {
                 return Err(MemoryError::ClockInvalid);
@@ -2264,6 +2465,12 @@ pub fn transition_status(
             record.lineage = eff_lineage;
             record.is_untrusted_data = true;
             record.forgotten = false;
+            if let Some(existing) = store.get(&rec_ref) {
+                check_store_entry_ref(rec_ref, existing)?;
+                if existing != &*record {
+                    return Err(MemoryError::NonIncreasingRevision);
+                }
+            }
             Ok(TransitionOutcome::ObservedRecorded {
                 record: *record,
                 block_seq_unchanged: true,
@@ -2284,14 +2491,8 @@ pub fn transition_status(
             if !has_falsification_condition {
                 return Err(MemoryError::FalsificationConditionRequired);
             }
-            let from_ref = RecordRef {
-                memory_id: cur.memory_id,
-                revision: cur.revision,
-            };
+            let from_ref = record_ref_of(cur);
             ensure_next_revision(from_ref, new_ref)?;
-            if store.contains_key(&new_ref) {
-                return Err(MemoryError::NonIncreasingRevision);
-            }
             validate_block_snapshot(blocks, None, Some(&cur.scope))?;
             let cur_lineage = effective_lineage(&cur.lineage, cur.obs_key);
             check_record_blocked(blocks, from_ref, &cur.scope, &cur_lineage)?;
@@ -2330,6 +2531,12 @@ pub fn transition_status(
                 kind: RelationKind::DerivedFrom,
                 target: from_ref,
             }];
+            if let Some(existing) = store.get(&new_ref) {
+                check_store_entry_ref(new_ref, existing)?;
+                if existing != &record {
+                    return Err(MemoryError::NonIncreasingRevision);
+                }
+            }
             Ok(TransitionOutcome::HypothesisCreated {
                 record,
                 from_ref,
@@ -2356,14 +2563,8 @@ pub fn transition_status(
             if !counterexample_coverage_complete {
                 return Err(MemoryError::CounterexampleCoverageIncomplete);
             }
-            let from_ref = RecordRef {
-                memory_id: cur.memory_id,
-                revision: cur.revision,
-            };
+            let from_ref = record_ref_of(cur);
             ensure_next_revision(from_ref, new_ref)?;
-            if store.contains_key(&new_ref) {
-                return Err(MemoryError::NonIncreasingRevision);
-            }
             validate_block_snapshot(blocks, None, Some(&cur.scope))?;
             let cur_lineage = effective_lineage(&cur.lineage, cur.obs_key);
             check_record_blocked(blocks, from_ref, &cur.scope, &cur_lineage)?;
@@ -2384,6 +2585,49 @@ pub fn transition_status(
                 Some(current_now),
             ) {
                 return Err(MemoryError::StaleObservation);
+            }
+
+            // Check already-linked counterexamples (direct links on `cur` plus reverse
+            // `Contradicts` edges in `store` targeting `from_ref`) BEFORE scanning `rounds`.
+            let mut existing_ce_refs = linked_counterexamples(cur);
+            for (&ce_ref, ce_rec) in store {
+                if ce_rec
+                    .relations
+                    .iter()
+                    .any(|rel| rel.kind == RelationKind::Contradicts && rel.target == from_ref)
+                {
+                    check_store_entry_ref(ce_ref, ce_rec)?;
+                    existing_ce_refs.insert(ce_ref);
+                }
+            }
+            for ce_ref in existing_ce_refs {
+                if let Some(ce_rec) = store.get(&ce_ref) {
+                    check_store_entry_ref(ce_ref, ce_rec)?;
+                    let ce_lineage = effective_lineage(&ce_rec.lineage, ce_rec.obs_key);
+                    let ce_quarantined = quarantined_keys.contains(&ce_rec.obs_key);
+                    let ce_blocked = blocks.blocked_revisions.contains(&ce_ref)
+                        || check_record_blocked(blocks, ce_ref, &cur.scope, &ce_lineage).is_err()
+                        || matches!(
+                            check_present_ancestors_unblocked(ce_rec, store, blocks),
+                            Err(MemoryError::TombstoneBlocked
+                                | MemoryError::RevocationBlocked
+                                | MemoryError::RevisionBlocked
+                                | MemoryError::ScopeFaultBlocked)
+                        );
+                    if ce_quarantined || ce_blocked {
+                        return Err(MemoryError::CounterexampleCoverageIncomplete);
+                    }
+                    if !matches!(
+                        ce_rec.status,
+                        MemoryStatus::Refuted | MemoryStatus::Unconfirmed
+                    ) {
+                        return Err(MemoryError::CounterexamplePresent);
+                    }
+                } else if blocks.blocked_revisions.contains(&ce_ref) {
+                    return Err(MemoryError::CounterexampleCoverageIncomplete);
+                } else {
+                    return Err(MemoryError::CounterexamplePresent);
+                }
             }
 
             // Any trustworthy counterexample under the same preconditions blocks promotion.
@@ -2508,6 +2752,12 @@ pub fn transition_status(
                 kind: RelationKind::Supersedes,
                 target: from_ref,
             });
+            if let Some(existing) = store.get(&new_ref) {
+                check_store_entry_ref(new_ref, existing)?;
+                if existing != &record {
+                    return Err(MemoryError::NonIncreasingRevision);
+                }
+            }
             Ok(TransitionOutcome::Generalized {
                 record,
                 from_ref,
@@ -2538,14 +2788,8 @@ pub fn transition_status(
             if !counterexample_trusted {
                 return Err(MemoryError::UntrustedCounterexample);
             }
-            let from_ref = RecordRef {
-                memory_id: cur.memory_id,
-                revision: cur.revision,
-            };
+            let from_ref = record_ref_of(cur);
             ensure_next_revision(from_ref, new_ref)?;
-            if store.contains_key(&new_ref) {
-                return Err(MemoryError::NonIncreasingRevision);
-            }
             validate_block_snapshot(blocks, None, Some(&cur.scope))?;
             let cur_lineage = effective_lineage(&cur.lineage, cur.obs_key);
             if max_tombstone_seq(blocks, &cur.scope, &cur_lineage).is_some() {
@@ -2557,6 +2801,7 @@ pub fn transition_status(
                 return Err(MemoryError::RevisionBlocked);
             }
             if let Some(ce_rec) = store.get(&counterexample_ref) {
+                check_store_entry_ref(counterexample_ref, ce_rec)?;
                 let ce_lineage = effective_lineage(&ce_rec.lineage, ce_rec.obs_key);
                 check_record_blocked(blocks, counterexample_ref, &ce_rec.scope, &ce_lineage)?;
                 if matches!(
@@ -2582,6 +2827,12 @@ pub fn transition_status(
                 kind: RelationKind::Supersedes,
                 target: from_ref,
             });
+            if let Some(existing) = store.get(&new_ref) {
+                check_store_entry_ref(new_ref, existing)?;
+                if existing != &record {
+                    return Err(MemoryError::NonIncreasingRevision);
+                }
+            }
             Ok(TransitionOutcome::Refuted {
                 record,
                 from_ref,
@@ -2603,14 +2854,8 @@ pub fn transition_status(
             if max_tombstone_seq(blocks, &cur.scope, &cur_lineage).is_some() {
                 return Err(MemoryError::DeletionTakesPrecedence);
             }
-            let from_ref = RecordRef {
-                memory_id: cur.memory_id,
-                revision: cur.revision,
-            };
+            let from_ref = record_ref_of(cur);
             ensure_next_revision(from_ref, new_ref)?;
-            if store.contains_key(&new_ref) {
-                return Err(MemoryError::NonIncreasingRevision);
-            }
             if blocks.blocked_revisions.contains(&new_ref) {
                 return Err(MemoryError::RevisionBlocked);
             }
@@ -2625,6 +2870,12 @@ pub fn transition_status(
                 kind: RelationKind::Supersedes,
                 target: from_ref,
             });
+            if let Some(existing) = store.get(&new_ref) {
+                check_store_entry_ref(new_ref, existing)?;
+                if existing != &record {
+                    return Err(MemoryError::NonIncreasingRevision);
+                }
+            }
             Ok(TransitionOutcome::Unconfirmed {
                 record,
                 from_ref,
@@ -2654,14 +2905,8 @@ pub fn transition_status(
             if !original_rechecked {
                 return Err(MemoryError::OriginalRecheckRequired);
             }
-            let from_ref = RecordRef {
-                memory_id: cur.memory_id,
-                revision: cur.revision,
-            };
+            let from_ref = record_ref_of(cur);
             if new_ref.memory_id != from_ref.memory_id || new_ref.revision <= from_ref.revision {
-                return Err(MemoryError::NonIncreasingRevision);
-            }
-            if store.contains_key(&new_ref) {
                 return Err(MemoryError::NonIncreasingRevision);
             }
             validate_block_snapshot(blocks, None, Some(&cur.scope))?;
@@ -2710,6 +2955,12 @@ pub fn transition_status(
                 kind: RelationKind::Supersedes,
                 target: from_ref,
             }];
+            if let Some(existing) = store.get(&new_ref) {
+                check_store_entry_ref(new_ref, existing)?;
+                if existing != &new_record {
+                    return Err(MemoryError::NonIncreasingRevision);
+                }
+            }
 
             Ok(TransitionOutcome::Corrected {
                 new_record,
@@ -2796,10 +3047,7 @@ pub fn rebuild_index_from_records(
     let mut eligible_map: BTreeMap<RecordRef, &MemoryRecord> = BTreeMap::new();
 
     for record in records {
-        let rec_ref = RecordRef {
-            memory_id: record.memory_id,
-            revision: record.revision,
-        };
+        let rec_ref = record_ref_of(record);
         if let Some(prev) = seen_refs.get(&rec_ref) {
             if *prev != record {
                 excluded_refs.insert(rec_ref);
@@ -2815,6 +3063,7 @@ pub fn rebuild_index_from_records(
         let eff_lineage = effective_lineage(&record.lineage, record.obs_key);
         if record.schema_version != MEMORY_SCHEMA_VERSION
             || record.lineage.is_empty()
+            || record.scope.use_modes.is_empty()
             || record
                 .task_chain
                 .as_ref()
@@ -2842,9 +3091,9 @@ pub fn rebuild_index_from_records(
         eligible_map.remove(r);
     }
 
-    // Kahn's topological peeling excludes missing parents, mixed derivatives, cycles, and
-    // self-loops (plus any descendants depending on them).
-    retain_grounded_acyclic(&mut eligible_map);
+    // Kahn's topological peeling excludes missing parents, mixed derivatives, cycles,
+    // self-loops, disjoint parent scopes, scope escalation, and ancestor-lineage blocks.
+    retain_grounded_graph(&mut eligible_map, blocks, Some(request_scope));
 
     Ok(IndexRebuildOutcome {
         retained: eligible_map.into_keys().collect(),
@@ -2897,18 +3146,15 @@ pub fn search_and_build_context(
 
     // Pre-filter strictly BEFORE ranking, counting, or building any diagnostics.
     // Locally eligible Generalized records stay in `eligible_map` until after duplicate-ref
-    // removal and Kahn's cycle/parent peeling so excluded mixed/cyclic derivatives never leak
-    // via `generalization_suppressed`.
+    // removal and Kahn's cycle/parent/common-scope peeling so excluded mixed/cyclic
+    // derivatives never leak via `generalization_suppressed`.
     let mut seen_refs: BTreeMap<RecordRef, &MemoryRecord> = BTreeMap::new();
     let mut excluded_refs: BTreeSet<RecordRef> = BTreeSet::new();
     let mut eligible_map: BTreeMap<RecordRef, &MemoryRecord> = BTreeMap::new();
     let mut forgotten_pool: BTreeMap<RecordRef, &MemoryRecord> = BTreeMap::new();
 
     for record in records {
-        let rec_ref = RecordRef {
-            memory_id: record.memory_id,
-            revision: record.revision,
-        };
+        let rec_ref = record_ref_of(record);
         if let Some(prev) = seen_refs.get(&rec_ref) {
             if *prev != record {
                 excluded_refs.insert(rec_ref);
@@ -2920,6 +3166,7 @@ pub fn search_and_build_context(
         let eff_lineage = effective_lineage(&record.lineage, record.obs_key);
         if record.schema_version != MEMORY_SCHEMA_VERSION
             || record.lineage.is_empty()
+            || record.scope.use_modes.is_empty()
             || record
                 .task_chain
                 .as_ref()
@@ -2970,8 +3217,9 @@ pub fn search_and_build_context(
         forgotten_pool.remove(r);
     }
 
-    // Remove missing parents, mixed derivatives, cycles, and self-loops FIRST.
-    retain_grounded_acyclic(&mut eligible_map);
+    // Remove missing parents, mixed derivatives, cycles, self-loops, disjoint parent
+    // scopes, scope escalation, and ancestor-lineage blocks FIRST.
+    retain_grounded_graph(&mut eligible_map, &request.blocks, Some(&query_scope));
 
     let mut generalization_suppressed = false;
     if !request.counterexample_coverage_complete {
@@ -2985,7 +3233,7 @@ pub fn search_and_build_context(
             for r in gen_refs {
                 eligible_map.remove(&r);
             }
-            retain_grounded_acyclic(&mut eligible_map);
+            retain_grounded_graph(&mut eligible_map, &request.blocks, Some(&query_scope));
         }
     }
 
@@ -2996,10 +3244,11 @@ pub fn search_and_build_context(
         for (&r, &rec) in &grounded_forgotten {
             union_map.entry(r).or_insert(rec);
         }
-        let grounded_union = compute_grounded_acyclic(&union_map);
+        let grounded_union =
+            compute_grounded_graph(&union_map, &request.blocks, Some(&query_scope));
         let prev_elig_len = eligible_map.len();
         let prev_forg_len = grounded_forgotten.len();
-        grounded_forgotten.retain(|r, _| grounded_union.contains(r));
+        grounded_forgotten.retain(|r, _| grounded_union.contains_key(r));
 
         let gen_missing_ce: Vec<RecordRef> = eligible_map
             .iter()
@@ -3016,7 +3265,7 @@ pub fn search_and_build_context(
             for r in gen_missing_ce {
                 eligible_map.remove(&r);
             }
-            retain_grounded_acyclic(&mut eligible_map);
+            retain_grounded_graph(&mut eligible_map, &request.blocks, Some(&query_scope));
         }
 
         let forg_gen_missing_ce: Vec<RecordRef> = grounded_forgotten
@@ -3080,6 +3329,19 @@ pub fn search_and_build_context(
         }
     }
 
+    // Final grounded graph (including rescued counterexamples and their ancestors).
+    let eligible_graph =
+        retain_grounded_graph(&mut eligible_map, &request.blocks, Some(&query_scope));
+
+    // All mandatory_refs must survive filtering, suppression, grounding, and rescue.
+    if !request
+        .mandatory_refs
+        .iter()
+        .all(|r| eligible_map.contains_key(r))
+    {
+        return Err(ContextError::MissingMandatoryEvidence);
+    }
+
     // Deterministic ranking over ONLY the authorized eligible slice.
     let mut eligible: Vec<&MemoryRecord> = eligible_map.into_values().collect();
     eligible.sort_by_key(|rec| record_rank_key(rec));
@@ -3087,10 +3349,7 @@ pub fn search_and_build_context(
 
     let mut mandatory_set: BTreeSet<RecordRef> = BTreeSet::new();
     for rec in &eligible {
-        let rec_ref = RecordRef {
-            memory_id: rec.memory_id,
-            revision: rec.revision,
-        };
+        let rec_ref = record_ref_of(rec);
         if request.mandatory_refs.contains(&rec_ref)
             || counterexample_refs.contains(&rec_ref)
             || mandatory_rescued_refs.contains(&rec_ref)
@@ -3112,17 +3371,11 @@ pub fn search_and_build_context(
             )
         })
     {
-        mandatory_set.insert(RecordRef {
-            memory_id: latest_obs.memory_id,
-            revision: latest_obs.revision,
-        });
+        mandatory_set.insert(record_ref_of(latest_obs));
     }
 
     let cost_of = |rec: &MemoryRecord| -> u64 {
-        let rec_ref = RecordRef {
-            memory_id: rec.memory_id,
-            revision: rec.revision,
-        };
+        let rec_ref = record_ref_of(rec);
         request
             .token_cost_overrides
             .get(&rec_ref)
@@ -3150,10 +3403,7 @@ pub fn search_and_build_context(
     let mut optional_candidates = Vec::new();
 
     for rec in eligible {
-        let rec_ref = RecordRef {
-            memory_id: rec.memory_id,
-            revision: rec.revision,
-        };
+        let rec_ref = record_ref_of(rec);
         let token_cost = cost_of(rec);
         let is_mandatory = mandatory_set.contains(&rec_ref);
         let item = ContextItem {
@@ -3191,9 +3441,25 @@ pub fn search_and_build_context(
     let mut items = Vec::with_capacity(mandatory_items.len() + optional_candidates.len());
     let mut bound_revisions = BTreeSet::new();
     let mut bound_lineage = BTreeSet::new();
+    let bind_item = |rec_ref: RecordRef,
+                     fallback_lineage: BTreeSet<LineageKey>,
+                     bound_revisions: &mut BTreeSet<RecordRef>,
+                     bound_lineage: &mut BTreeSet<LineageKey>| {
+        bound_revisions.insert(rec_ref);
+        if let Some(info) = eligible_graph.get(&rec_ref) {
+            bound_revisions.extend(info.anc_refs.iter().copied());
+            bound_lineage.extend(info.eff_lineage.iter().copied());
+        } else {
+            bound_lineage.extend(fallback_lineage);
+        }
+    };
     for (item, lineage) in mandatory_items {
-        bound_revisions.insert(item.record_ref);
-        bound_lineage.extend(lineage);
+        bind_item(
+            item.record_ref,
+            lineage,
+            &mut bound_revisions,
+            &mut bound_lineage,
+        );
         items.push(item);
     }
 
@@ -3202,8 +3468,12 @@ pub fn search_and_build_context(
         match used_tokens.checked_add(item.token_cost) {
             Some(next) if next <= available_input_tokens => {
                 used_tokens = next;
-                bound_revisions.insert(item.record_ref);
-                bound_lineage.extend(lineage);
+                bind_item(
+                    item.record_ref,
+                    lineage,
+                    &mut bound_revisions,
+                    &mut bound_lineage,
+                );
                 items.push(item);
             }
             _ => {
@@ -3212,8 +3482,20 @@ pub fn search_and_build_context(
         }
     }
 
+    let included_refs: BTreeSet<RecordRef> = items.iter().map(|i| i.record_ref).collect();
+    if !request
+        .mandatory_refs
+        .iter()
+        .all(|r| included_refs.contains(r))
+    {
+        return Err(ContextError::MissingMandatoryEvidence);
+    }
+
     let lineage_binding = if bound_revisions.is_empty() {
-        LineageBinding::Empty
+        LineageBinding::EmptyScoped {
+            scope: query_scope,
+            block_seq: verified_seq,
+        }
     } else {
         LineageBinding::Bound {
             revisions: bound_revisions,
@@ -3295,49 +3577,15 @@ pub fn evaluate_boundary(input: &BoundaryInput) -> BoundaryOutcome {
         (None, None) => {}
     }
 
-    let (revisions, full_lineage, scope, bound_seq) = match &input.binding {
-        LineageBinding::Empty => {
-            let verified_block_seq = match validate_block_snapshot(&input.blocks, None, None) {
-                Ok(seq) => seq,
-                Err(reason) => return BoundaryOutcome::Blocked { reason },
-            };
-            if input.kind == BoundaryKind::ConsolidationPublish {
-                match (&input.durable_cursor, &input.candidate_cursor) {
-                    (Some(_), None) | (None, Some(_)) => {
-                        return BoundaryOutcome::DiscardedConsolidation {
-                            preserved_cursor: input.durable_cursor.clone(),
-                            reason: MemoryError::CheckpointStale,
-                        };
-                    }
-                    (Some(durable), Some(candidate)) => {
-                        if durable != candidate {
-                            return BoundaryOutcome::DiscardedConsolidation {
-                                preserved_cursor: input.durable_cursor.clone(),
-                                reason: MemoryError::CheckpointStale,
-                            };
-                        }
-                        if let Err(reason) = can_resume_consolidation(
-                            durable,
-                            &durable.input_revisions,
-                            durable.policy_version,
-                            &input.blocks,
-                        ) {
-                            return BoundaryOutcome::DiscardedConsolidation {
-                                preserved_cursor: input.durable_cursor.clone(),
-                                reason,
-                            };
-                        }
-                        if !durable.input_revisions.is_empty() {
-                            return BoundaryOutcome::DiscardedConsolidation {
-                                preserved_cursor: input.durable_cursor.clone(),
-                                reason: MemoryError::CheckpointStale,
-                            };
-                        }
-                    }
-                    (None, None) => {}
-                }
+    let (revisions, full_lineage, bound_scope, bound_seq_opt) = match &input.binding {
+        LineageBinding::Empty => (None, None, None, None),
+        LineageBinding::EmptyScoped { scope, block_seq } => {
+            if scope.use_modes.is_empty() {
+                return BoundaryOutcome::Blocked {
+                    reason: MemoryError::IncompleteLineage,
+                };
             }
-            return BoundaryOutcome::Proceed { verified_block_seq };
+            (None, None, Some(scope), Some(*block_seq))
         }
         LineageBinding::Missing => {
             return BoundaryOutcome::Blocked {
@@ -3355,36 +3603,61 @@ pub fn evaluate_boundary(input: &BoundaryInput) -> BoundaryOutcome {
                     reason: MemoryError::IncompleteLineage,
                 };
             }
-            (revisions, full_lineage, scope, *block_seq)
+            (
+                Some(revisions),
+                Some(full_lineage),
+                Some(scope),
+                Some(*block_seq),
+            )
         }
     };
 
-    let latest = match validate_block_snapshot(&input.blocks, None, Some(scope)) {
-        Ok(seq) => seq,
-        Err(reason) => return BoundaryOutcome::Blocked { reason },
-    };
+    let empty_lineage = BTreeSet::new();
+    let empty_revs = BTreeSet::new();
 
-    let block_reason = if bound_seq > latest {
-        Some(MemoryError::BlockSeqRegressed)
-    } else if bound_seq < latest {
-        Some(MemoryError::BlockSeqStale {
-            bound: bound_seq,
-            latest,
-        })
-    } else if revisions
-        .iter()
-        .any(|r| input.blocks.blocked_revisions.contains(r))
+    let (latest_opt, block_reason) = match validate_block_snapshot(&input.blocks, None, bound_scope)
     {
-        Some(MemoryError::RevisionBlocked)
-    } else if max_tombstone_seq(&input.blocks, scope, full_lineage).is_some() {
-        Some(MemoryError::TombstoneBlocked)
-    } else if max_revocation_seq(&input.blocks, scope, full_lineage).is_some() {
-        Some(MemoryError::RevocationBlocked)
-    } else {
-        None
+        Ok(latest) => {
+            let reason = if let Some(bound_seq) = bound_seq_opt
+                && bound_seq > latest
+            {
+                Some(MemoryError::BlockSeqRegressed)
+            } else if let (Some(scope), Some(lin)) = (bound_scope, full_lineage)
+                && max_tombstone_seq(&input.blocks, scope, lin).is_some()
+            {
+                Some(MemoryError::TombstoneBlocked)
+            } else if let Some(scope) = bound_scope
+                && max_revocation_seq(&input.blocks, scope, full_lineage.unwrap_or(&empty_lineage))
+                    .is_some()
+            {
+                Some(MemoryError::RevocationBlocked)
+            } else if let Some(revs) = revisions
+                && revs
+                    .iter()
+                    .any(|r| input.blocks.blocked_revisions.contains(r))
+            {
+                Some(MemoryError::RevisionBlocked)
+            } else if let Some(bound_seq) = bound_seq_opt
+                && bound_seq < latest
+            {
+                Some(MemoryError::BlockSeqStale {
+                    bound: bound_seq,
+                    latest,
+                })
+            } else {
+                None
+            };
+            (Some(latest), reason)
+        }
+        Err(reason) => (None, Some(reason)),
     };
 
     let Some(reason) = block_reason else {
+        let Some(latest) = latest_opt else {
+            return BoundaryOutcome::Blocked {
+                reason: MemoryError::BlockSeqUnknown,
+            };
+        };
         if input.kind == BoundaryKind::ConsolidationPublish {
             match (&input.durable_cursor, &input.candidate_cursor) {
                 (Some(_), None) | (None, Some(_)) => {
@@ -3402,8 +3675,8 @@ pub fn evaluate_boundary(input: &BoundaryInput) -> BoundaryOutcome {
                     }
                     if let Err(reason) = can_resume_consolidation(
                         durable,
-                        revisions,
-                        scope.policy_version,
+                        revisions.unwrap_or(&empty_revs),
+                        bound_scope.map_or(durable.policy_version, |s| s.policy_version),
                         &input.blocks,
                     ) {
                         return BoundaryOutcome::DiscardedConsolidation {
@@ -3411,10 +3684,27 @@ pub fn evaluate_boundary(input: &BoundaryInput) -> BoundaryOutcome {
                             reason,
                         };
                     }
-                    if durable.scope != *scope
-                        || durable.full_lineage != *full_lineage
-                        || durable.block_seq != bound_seq
-                    {
+                    if let (Some(scope), Some(bound_seq)) = (bound_scope, bound_seq_opt) {
+                        if let Some(lin) = full_lineage {
+                            if durable.scope != *scope
+                                || durable.full_lineage != *lin
+                                || durable.block_seq != bound_seq
+                            {
+                                return BoundaryOutcome::DiscardedConsolidation {
+                                    preserved_cursor: input.durable_cursor.clone(),
+                                    reason: MemoryError::CheckpointStale,
+                                };
+                            }
+                        } else if !durable.input_revisions.is_empty()
+                            || durable.scope != *scope
+                            || durable.block_seq != bound_seq
+                        {
+                            return BoundaryOutcome::DiscardedConsolidation {
+                                preserved_cursor: input.durable_cursor.clone(),
+                                reason: MemoryError::CheckpointStale,
+                            };
+                        }
+                    } else if !durable.input_revisions.is_empty() {
                         return BoundaryOutcome::DiscardedConsolidation {
                             preserved_cursor: input.durable_cursor.clone(),
                             reason: MemoryError::CheckpointStale,
@@ -3547,6 +3837,10 @@ pub fn evaluate_deletion_request(
         if eff_lineage.contains(&request.lineage_key) && request.target_scope.matches(&record.scope)
         {
             affected_derivations.insert(rec_ref);
+            let body_ref = record_ref_of(record);
+            if body_ref != rec_ref {
+                affected_derivations.insert(body_ref);
+            }
             let scan = collect_affected_dependents(rec_ref, store, reverse_index);
             affected_derivations.extend(scan.dependents);
             missing_index_edges.extend(scan.missing_index_edges);

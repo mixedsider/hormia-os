@@ -6122,8 +6122,842 @@ fn r3_obs_key_lineage_observed_parent_transitions_consolidation_and_ingest_fixes
             candidate_cursor: None,
             is_subsequent_effect: false,
         }),
-        BoundaryOutcome::Blocked {
+        BoundaryOutcome::RejectedRead {
             reason: MemoryError::ScopeFaultBlocked
+        }
+    );
+}
+
+#[test]
+fn r4_codex_review_mandatory_immutability_common_scope_empty_adopt_counterexample_recovery_and_budget()
+ {
+    let blocks = clean_blocks(10);
+    let now = Some(at(1, 50));
+    let sc_read = scope(1, 1, TARGET, &[UseMode::Read], 2);
+    let sc_exec = scope(1, 1, TARGET, &[UseMode::Execute], 2);
+    let sc_both = scope(1, 1, TARGET, &[UseMode::Read, UseMode::Execute], 2);
+
+    // 1. P1 (Mandatory refs): missing, tombstoned, revoked, expired, out-of-scope, or suppressed Generalized
+    // in mandatory_refs returns MissingMandatoryEvidence (distinct from normal empty Ok).
+    let mut req_empty = base_context_request(blocks.clone(), 4_000, 0);
+    req_empty.use_mode = UseMode::Read;
+    req_empty.bound_block_seq = Some(BlockSeq(10));
+    req_empty.now = now;
+    req_empty.mandatory_header_tokens = 0;
+    req_empty.mandatory_constraints.clear();
+    req_empty.success_criteria.clear();
+    req_empty.drop_criteria.clear();
+    let empty_ok = search_and_build_context(&[], &req_empty).expect("empty without mandatory refs");
+    assert!(empty_ok.items.is_empty());
+
+    let missing_ref = RecordRef {
+        memory_id: MemoryId(404),
+        revision: Revision(1),
+    };
+    let mut req_miss = req_empty.clone();
+    req_miss.mandatory_refs.insert(missing_ref);
+    assert_eq!(
+        search_and_build_context(&[], &req_miss),
+        Err(ContextError::MissingMandatoryEvidence)
+    );
+
+    let rec_expired = make_record(
+        1,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (1, 1, 1),
+        (10, 20),
+    );
+    let mut req_exp = req_empty.clone();
+    req_exp.mandatory_refs.insert(RecordRef {
+        memory_id: MemoryId(1),
+        revision: Revision(1),
+    });
+    assert_eq!(
+        search_and_build_context(&[rec_expired], &req_exp),
+        Err(ContextError::MissingMandatoryEvidence)
+    );
+
+    let rec_out_scope = make_record(
+        2,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_exec.clone(),
+        (2, 2, 2),
+        (10, 100),
+    );
+    let mut req_oos = req_empty.clone();
+    req_oos.mandatory_refs.insert(RecordRef {
+        memory_id: MemoryId(2),
+        revision: Revision(1),
+    });
+    assert_eq!(
+        search_and_build_context(&[rec_out_scope], &req_oos),
+        Err(ContextError::MissingMandatoryEvidence)
+    );
+
+    let rec_gen = make_record(
+        3,
+        1,
+        MemoryKind::Semantic,
+        MemoryStatus::Generalized,
+        sc_read.clone(),
+        (3, 3, 3),
+        (10, 100),
+    );
+    let mut req_sup = req_empty.clone();
+    req_sup.counterexample_coverage_complete = false;
+    req_sup.mandatory_refs.insert(RecordRef {
+        memory_id: MemoryId(3),
+        revision: Revision(1),
+    });
+    assert_eq!(
+        search_and_build_context(&[rec_gen], &req_sup),
+        Err(ContextError::MissingMandatoryEvidence)
+    );
+
+    let rec_tomb = make_record(
+        4,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (4, 4, 4),
+        (10, 100),
+    );
+    let mut tomb_b = blocks.clone();
+    tomb_b.tombstones.insert(Tombstone {
+        lineage_key: LineageKey::from_obs_key_ord(rec_tomb.obs_key),
+        target_scope: ScopeMask::all(),
+        block_seq: BlockSeq(10),
+    });
+    let mut req_tomb = req_empty.clone();
+    req_tomb.blocks = tomb_b;
+    req_tomb.mandatory_refs.insert(RecordRef {
+        memory_id: MemoryId(4),
+        revision: Revision(1),
+    });
+    assert_eq!(
+        search_and_build_context(&[rec_tomb], &req_tomb),
+        Err(ContextError::MissingMandatoryEvidence)
+    );
+
+    // 2. P1 (Immutability): store key vs body RecordRef mismatch rejected; identical redelivery Ok, differing conflict Err.
+    let key_1_1 = RecordRef {
+        memory_id: MemoryId(1),
+        revision: Revision(1),
+    };
+    let rec_1_2 = make_record(
+        1,
+        2,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (1, 1, 1),
+        (10, 100),
+    );
+    let rec_9_1 = make_record(
+        9,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (9, 9, 9),
+        (10, 100),
+    );
+    let store_sub = BTreeMap::from([(key_1_1, rec_1_2)]);
+    let store_wrong_id = BTreeMap::from([(key_1_1, rec_9_1)]);
+    let bind_1_1 = LineageBinding::Bound {
+        revisions: BTreeSet::from([key_1_1]),
+        full_lineage: BTreeSet::from([LineageKey {
+            source_id: 1,
+            cause_id: 1,
+            origin_id: 1,
+        }]),
+        scope: sc_read.clone(),
+        block_seq: BlockSeq(10),
+    };
+    assert_eq!(
+        verify_lineage_completeness(&bind_1_1, &store_sub, &blocks, None, TARGET_KEY, now),
+        Err(MemoryError::RevisionSubstitution {
+            expected: Revision(1),
+            actual: Revision(2)
+        })
+    );
+    assert_eq!(
+        verify_lineage_completeness(&bind_1_1, &store_wrong_id, &blocks, None, TARGET_KEY, now),
+        Err(MemoryError::IncompleteLineage)
+    );
+    let drv_spec = DeriveSpec {
+        schema_version: MEMORY_SCHEMA_VERSION,
+        new_ref: RecordRef {
+            memory_id: MemoryId(20),
+            revision: Revision(1),
+        },
+        kind: MemoryKind::Semantic,
+        status: MemoryStatus::Hypothesis,
+        parent_refs: vec![key_1_1],
+        requested_scope: None,
+        importance: 10,
+        source_ref: "drv://local".to_string(),
+        source_version: 1,
+        event_id: 20,
+        obs_key: ObservationKeyOrd {
+            source_id: 20,
+            cause_id: 20,
+            observation_id: 20,
+        },
+        observed_at: at_key(1, 40),
+        recorded_at: at_key(1, 40),
+        task_chain: None,
+        summary: "drv".to_string(),
+        conditions: Vec::new(),
+        has_falsification_condition: true,
+        capability_version: None,
+        counterexample_refs: Vec::new(),
+    };
+    assert_eq!(
+        derive_record(drv_spec.clone(), &store_sub, &blocks, None, now),
+        Err(MemoryError::RevisionSubstitution {
+            expected: Revision(1),
+            actual: Revision(2)
+        })
+    );
+    assert_eq!(
+        derive_record(drv_spec.clone(), &store_wrong_id, &blocks, None, now),
+        Err(MemoryError::IncompleteLineage)
+    );
+
+    // Identical redelivery succeeds; differing content on same RecordRef fails.
+    let base_parent = make_record(
+        1,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (1, 1, 1),
+        (10, 100),
+    );
+    let base_store = BTreeMap::from([(key_1_1, base_parent.clone())]);
+    let derived_ok = derive_record(drv_spec.clone(), &base_store, &blocks, None, now)
+        .expect("initial derive ok");
+    let mut redeliv_store = base_store.clone();
+    redeliv_store.insert(drv_spec.new_ref, derived_ok.clone());
+    assert_eq!(
+        derive_record(drv_spec.clone(), &redeliv_store, &blocks, None, now),
+        Ok(derived_ok.clone())
+    );
+    let mut conflict_rec = derived_ok;
+    conflict_rec.summary = "tampered".to_string();
+    redeliv_store.insert(drv_spec.new_ref, conflict_rec);
+    assert_eq!(
+        derive_record(drv_spec, &redeliv_store, &blocks, None, now),
+        Err(MemoryError::NonIncreasingRevision)
+    );
+
+    // Same redelivery vs conflict check for RecordObserved and ProposeHypothesis.
+    assert!(
+        transition_status(
+            None,
+            TransitionEvent::RecordObserved {
+                record: Box::new(base_parent.clone()),
+                source_authorized: true,
+                origin: ProvenanceOrigin::DirectMeasurement,
+            },
+            &base_store,
+            &blocks,
+            None,
+            now,
+        )
+        .is_ok()
+    );
+    let mut diff_obs = base_parent.clone();
+    diff_obs.summary = "conflict".to_string();
+    assert_eq!(
+        transition_status(
+            None,
+            TransitionEvent::RecordObserved {
+                record: Box::new(diff_obs),
+                source_authorized: true,
+                origin: ProvenanceOrigin::DirectMeasurement,
+            },
+            &base_store,
+            &blocks,
+            None,
+            now,
+        ),
+        Err(MemoryError::NonIncreasingRevision)
+    );
+
+    // 3. P1 (Derivation / rebuild common scope): disjoint parents rejected everywhere; escalation excluded.
+    let p_read = make_record(
+        10,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (10, 10, 10),
+        (10, 100),
+    );
+    let p_exec = make_record(
+        11,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_exec.clone(),
+        (11, 11, 11),
+        (10, 100),
+    );
+    let p_read_ref = RecordRef {
+        memory_id: MemoryId(10),
+        revision: Revision(1),
+    };
+    let p_exec_ref = RecordRef {
+        memory_id: MemoryId(11),
+        revision: Revision(1),
+    };
+    let disjoint_store =
+        BTreeMap::from([(p_read_ref, p_read.clone()), (p_exec_ref, p_exec.clone())]);
+    assert_eq!(
+        derive_record(
+            DeriveSpec {
+                schema_version: MEMORY_SCHEMA_VERSION,
+                new_ref: RecordRef {
+                    memory_id: MemoryId(12),
+                    revision: Revision(1),
+                },
+                kind: MemoryKind::Semantic,
+                status: MemoryStatus::Hypothesis,
+                parent_refs: vec![p_read_ref, p_exec_ref],
+                requested_scope: None,
+                importance: 10,
+                source_ref: "drv://local".to_string(),
+                source_version: 1,
+                event_id: 12,
+                obs_key: ObservationKeyOrd {
+                    source_id: 12,
+                    cause_id: 12,
+                    observation_id: 12,
+                },
+                observed_at: at_key(1, 40),
+                recorded_at: at_key(1, 40),
+                task_chain: None,
+                summary: "disjoint".to_string(),
+                conditions: Vec::new(),
+                has_falsification_condition: true,
+                capability_version: None,
+                counterexample_refs: Vec::new(),
+            },
+            &disjoint_store,
+            &blocks,
+            None,
+            now,
+        ),
+        Err(MemoryError::EmptyScopeIntersection)
+    );
+    let mut bad_child = make_record(
+        12,
+        1,
+        MemoryKind::Semantic,
+        MemoryStatus::Hypothesis,
+        sc_both.clone(),
+        (12, 12, 12),
+        (10, 100),
+    );
+    bad_child.derived_inputs = vec![p_read_ref, p_exec_ref];
+    let bad_child_ref = RecordRef {
+        memory_id: MemoryId(12),
+        revision: Revision(1),
+    };
+    let reb_disjoint = rebuild_index_from_records(
+        &[p_read.clone(), p_exec.clone(), bad_child.clone()],
+        &blocks,
+        &sc_both,
+        now,
+    )
+    .expect("rebuild succeeds");
+    assert!(!reb_disjoint.retained.contains(&bad_child_ref));
+    assert!(reb_disjoint.retained.contains(&p_read_ref));
+    assert!(reb_disjoint.retained.contains(&p_exec_ref));
+
+    // Scope escalation in rebuild/search: child {Read, Execute} derived from parent {Read} must be excluded.
+    let mut escalated = make_record(
+        13,
+        1,
+        MemoryKind::Semantic,
+        MemoryStatus::Hypothesis,
+        sc_both.clone(),
+        (13, 13, 13),
+        (10, 100),
+    );
+    escalated.derived_inputs = vec![p_read_ref];
+    let escalated_ref = RecordRef {
+        memory_id: MemoryId(13),
+        revision: Revision(1),
+    };
+    let reb_esc = rebuild_index_from_records(&[p_read.clone(), escalated], &blocks, &sc_both, now)
+        .expect("rebuild excludes escalated child");
+    assert!(!reb_esc.retained.contains(&escalated_ref));
+
+    // Common-scope revocation pass in derive_record: P1 {Read, Execute} revoked on Execute only + P2 {Read} => Ok({Read}).
+    let p_both = make_record(
+        14,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_both.clone(),
+        (14, 14, 14),
+        (10, 100),
+    );
+    let p_both_ref = RecordRef {
+        memory_id: MemoryId(14),
+        revision: Revision(1),
+    };
+    let mut b_exec_rev = blocks.clone();
+    b_exec_rev.revocations.insert(Revocation {
+        scope: ScopeMask {
+            use_mode: Some(UseMode::Execute),
+            ..ScopeMask::all()
+        },
+        lineage_key: None,
+        block_seq: BlockSeq(10),
+        revoked_below_policy: None,
+    });
+    let common_ok = derive_record(
+        DeriveSpec {
+            schema_version: MEMORY_SCHEMA_VERSION,
+            new_ref: RecordRef {
+                memory_id: MemoryId(15),
+                revision: Revision(1),
+            },
+            kind: MemoryKind::Semantic,
+            status: MemoryStatus::Hypothesis,
+            parent_refs: vec![p_both_ref, p_read_ref],
+            requested_scope: None,
+            importance: 10,
+            source_ref: "drv://local".to_string(),
+            source_version: 1,
+            event_id: 15,
+            obs_key: ObservationKeyOrd {
+                source_id: 15,
+                cause_id: 15,
+                observation_id: 15,
+            },
+            observed_at: at_key(1, 40),
+            recorded_at: at_key(1, 40),
+            task_chain: None,
+            summary: "narrowed-common".to_string(),
+            conditions: Vec::new(),
+            has_falsification_condition: true,
+            capability_version: None,
+            counterexample_refs: Vec::new(),
+        },
+        &BTreeMap::from([(p_both_ref, p_both), (p_read_ref, p_read)]),
+        &b_exec_rev,
+        None,
+        now,
+    )
+    .expect("derive with common unrevoked Read scope succeeds");
+    assert_eq!(common_ok.scope.use_modes, BTreeSet::from([UseMode::Read]));
+
+    // 4. P1 (Empty context adoption & blocking precedence): EmptyScoped preserves scope & BlockSeq.
+    let empty_binding = empty_ok.lineage_binding;
+    assert!(matches!(
+        empty_binding,
+        LineageBinding::EmptyScoped {
+            ref scope,
+            block_seq: BlockSeq(10)
+        } if scope == &sc_read
+    ));
+    let mut b_rev_all = clean_blocks(10);
+    b_rev_all.revocations.insert(Revocation {
+        scope: ScopeMask {
+            purpose_id: Some(1),
+            use_mode: Some(UseMode::Read),
+            ..ScopeMask::all()
+        },
+        lineage_key: None,
+        block_seq: BlockSeq(10),
+        revoked_below_policy: None,
+    });
+    assert_eq!(
+        evaluate_boundary(&BoundaryInput {
+            kind: BoundaryKind::ReadAdopt,
+            order: SerializationOrder::BlockFirst,
+            binding: empty_binding.clone(),
+            bound_revision: None,
+            supplied_revision: None,
+            blocks: b_rev_all,
+            goal_state: None,
+            action_state: None,
+            durable_cursor: None,
+            candidate_cursor: None,
+            is_subsequent_effect: false,
+        }),
+        BoundaryOutcome::RejectedRead {
+            reason: MemoryError::RevocationBlocked
+        }
+    );
+    assert_eq!(
+        evaluate_boundary(&BoundaryInput {
+            kind: BoundaryKind::ReadAdopt,
+            order: SerializationOrder::BlockFirst,
+            binding: empty_binding,
+            bound_revision: None,
+            supplied_revision: None,
+            blocks: clean_blocks(11),
+            goal_state: None,
+            action_state: None,
+            durable_cursor: None,
+            candidate_cursor: None,
+            is_subsequent_effect: false,
+        }),
+        BoundaryOutcome::RejectedRead {
+            reason: MemoryError::BlockSeqStale {
+                bound: BlockSeq(10),
+                latest: BlockSeq(11),
+            }
+        }
+    );
+    // Precedence: TombstoneBlocked > RevocationBlocked > RevisionBlocked > BlockSeqStale.
+    let mut b_prec = clean_blocks(12);
+    b_prec.tombstones.insert(Tombstone {
+        lineage_key: LineageKey {
+            source_id: 1,
+            cause_id: 1,
+            origin_id: 1,
+        },
+        target_scope: ScopeMask::all(),
+        block_seq: BlockSeq(12),
+    });
+    b_prec.revocations.insert(Revocation {
+        scope: ScopeMask::all(),
+        lineage_key: None,
+        block_seq: BlockSeq(12),
+        revoked_below_policy: None,
+    });
+    b_prec.blocked_revisions.insert(key_1_1);
+    assert_eq!(
+        evaluate_boundary(&BoundaryInput {
+            kind: BoundaryKind::ReadAdopt,
+            order: SerializationOrder::BlockFirst,
+            binding: bind_1_1.clone(),
+            bound_revision: Some(Revision(1)),
+            supplied_revision: Some(Revision(1)),
+            blocks: b_prec,
+            goal_state: None,
+            action_state: None,
+            durable_cursor: None,
+            candidate_cursor: None,
+            is_subsequent_effect: false,
+        }),
+        BoundaryOutcome::RejectedRead {
+            reason: MemoryError::TombstoneBlocked
+        }
+    );
+
+    // 5. P1 (Generalization): already-linked valid or blocked counterexample blocks PromoteGeneralized.
+    let mut hyp = make_record(
+        30,
+        1,
+        MemoryKind::Semantic,
+        MemoryStatus::Hypothesis,
+        sc_read.clone(),
+        (30, 30, 30),
+        (10, 100),
+    );
+    let hyp_ref = RecordRef {
+        memory_id: MemoryId(30),
+        revision: Revision(1),
+    };
+    let ce_rec = make_record(
+        31,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (31, 31, 31),
+        (10, 100),
+    );
+    let ce_ref = RecordRef {
+        memory_id: MemoryId(31),
+        revision: Revision(1),
+    };
+    hyp.counterexample_refs.push(ce_ref);
+    let prom_rounds = vec![
+        round(
+            1,
+            (41, 41, 41),
+            Some(41),
+            ProvenanceOrigin::DirectMeasurement,
+            (20, 30),
+            true,
+            false,
+        ),
+        round(
+            2,
+            (42, 42, 42),
+            Some(42),
+            ProvenanceOrigin::DirectMeasurement,
+            (20, 30),
+            true,
+            false,
+        ),
+    ];
+    assert_eq!(
+        transition_status(
+            Some(&hyp),
+            TransitionEvent::PromoteGeneralized {
+                new_ref: RecordRef {
+                    memory_id: MemoryId(30),
+                    revision: Revision(2),
+                },
+                expected_preconditions: "pre-v1".to_string(),
+                expected_prediction: "persists-until-t60".to_string(),
+                rounds: prom_rounds.clone(),
+                quarantined_keys: BTreeSet::new(),
+                counterexample_coverage_complete: true,
+            },
+            &BTreeMap::from([(ce_ref, ce_rec.clone())]),
+            &blocks,
+            None,
+            now,
+        ),
+        Err(MemoryError::CounterexamplePresent)
+    );
+    let mut b_ce_blk = blocks.clone();
+    b_ce_blk.blocked_revisions.insert(ce_ref);
+    assert_eq!(
+        transition_status(
+            Some(&hyp),
+            TransitionEvent::PromoteGeneralized {
+                new_ref: RecordRef {
+                    memory_id: MemoryId(30),
+                    revision: Revision(2),
+                },
+                expected_preconditions: "pre-v1".to_string(),
+                expected_prediction: "persists-until-t60".to_string(),
+                rounds: prom_rounds.clone(),
+                quarantined_keys: BTreeSet::new(),
+                counterexample_coverage_complete: true,
+            },
+            &BTreeMap::from([(ce_ref, ce_rec)]),
+            &b_ce_blk,
+            None,
+            now,
+        ),
+        Err(MemoryError::CounterexampleCoverageIncomplete)
+    );
+    // Reverse Contradicts edge stored on another record in store also blocks promotion.
+    let hyp_clean = make_record(
+        30,
+        1,
+        MemoryKind::Semantic,
+        MemoryStatus::Hypothesis,
+        sc_read.clone(),
+        (30, 30, 30),
+        (10, 100),
+    );
+    let mut contra_rec = make_record(
+        32,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (32, 32, 32),
+        (10, 100),
+    );
+    contra_rec.relations.push(Relation {
+        kind: RelationKind::Contradicts,
+        target: hyp_ref,
+    });
+    assert_eq!(
+        transition_status(
+            Some(&hyp_clean),
+            TransitionEvent::PromoteGeneralized {
+                new_ref: RecordRef {
+                    memory_id: MemoryId(30),
+                    revision: Revision(2),
+                },
+                expected_preconditions: "pre-v1".to_string(),
+                expected_prediction: "persists-until-t60".to_string(),
+                rounds: prom_rounds,
+                quarantined_keys: BTreeSet::new(),
+                counterexample_coverage_complete: true,
+            },
+            &BTreeMap::from([(
+                RecordRef {
+                    memory_id: MemoryId(32),
+                    revision: Revision(1),
+                },
+                contra_rec,
+            )]),
+            &blocks,
+            None,
+            now,
+        ),
+        Err(MemoryError::CounterexamplePresent)
+    );
+
+    // 6. P2 (Recovery): BlockHistoryGap / BlockSeqUnknown after start quarantine in-flight work.
+    let mut b_gap = clean_blocks(10);
+    b_gap.missing_seqs.insert(5);
+    for (kind, order, act_state, expected_reason) in [
+        (
+            BoundaryKind::ActionStart,
+            SerializationOrder::UseFirst,
+            Some(ActionState::Started),
+            MemoryError::BlockHistoryGap,
+        ),
+        (
+            BoundaryKind::EffectStart,
+            SerializationOrder::UseFirst,
+            Some(ActionState::Started),
+            MemoryError::BlockHistoryGap,
+        ),
+        (
+            BoundaryKind::ActionStart,
+            SerializationOrder::BlockFirst,
+            Some(ActionState::Checking),
+            MemoryError::BlockHistoryGap,
+        ),
+    ] {
+        assert_eq!(
+            evaluate_boundary(&BoundaryInput {
+                kind,
+                order,
+                binding: bind_1_1.clone(),
+                bound_revision: Some(Revision(1)),
+                supplied_revision: Some(Revision(1)),
+                blocks: b_gap.clone(),
+                goal_state: None,
+                action_state: act_state,
+                durable_cursor: None,
+                candidate_cursor: None,
+                is_subsequent_effect: false,
+            }),
+            BoundaryOutcome::QuarantineInFlight {
+                forbid_subsequent_effect: true,
+                requires_review: true,
+                assume_not_run: false,
+                reason: expected_reason,
+            }
+        );
+    }
+    assert_eq!(
+        evaluate_boundary(&BoundaryInput {
+            kind: BoundaryKind::EffectStart,
+            order: SerializationOrder::UseFirst,
+            binding: bind_1_1,
+            bound_revision: Some(Revision(1)),
+            supplied_revision: Some(Revision(1)),
+            blocks: BlockSnapshot::default(),
+            goal_state: None,
+            action_state: Some(ActionState::Started),
+            durable_cursor: None,
+            candidate_cursor: None,
+            is_subsequent_effect: false,
+        }),
+        BoundaryOutcome::QuarantineInFlight {
+            forbid_subsequent_effect: true,
+            requires_review: true,
+            assume_not_run: false,
+            reason: MemoryError::BlockSeqUnknown,
+        }
+    );
+
+    // 7. P2 (Context budget vs lineage binding): omitted optional parent still stays in bound_revisions & full_lineage.
+    let big_parent = make_record(
+        50,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (50, 50, 50),
+        (10, 100),
+    );
+    let big_parent_ref = RecordRef {
+        memory_id: MemoryId(50),
+        revision: Revision(1),
+    };
+    let latest_obs = make_record(
+        52,
+        1,
+        MemoryKind::Episodic,
+        MemoryStatus::Observed,
+        sc_read.clone(),
+        (52, 52, 52),
+        (20, 100),
+    );
+    let latest_obs_ref = RecordRef {
+        memory_id: MemoryId(52),
+        revision: Revision(1),
+    };
+    let mut small_child = make_record(
+        51,
+        1,
+        MemoryKind::Semantic,
+        MemoryStatus::Hypothesis,
+        sc_read,
+        (51, 51, 51),
+        (10, 100),
+    );
+    small_child.derived_inputs = vec![big_parent_ref];
+    let small_child_ref = RecordRef {
+        memory_id: MemoryId(51),
+        revision: Revision(1),
+    };
+    let mut req_bud = req_empty;
+    req_bud.max_input_tokens = 50;
+    req_bud.output_tokens = 0;
+    req_bud.mandatory_refs.insert(small_child_ref);
+    req_bud.token_cost_overrides.insert(big_parent_ref, 500);
+    req_bud.token_cost_overrides.insert(small_child_ref, 10);
+    req_bud.token_cost_overrides.insert(latest_obs_ref, 5);
+    let bundle = search_and_build_context(&[big_parent, latest_obs, small_child], &req_bud)
+        .expect("budget packs child and latest obs while omitting big_parent");
+    assert_eq!(bundle.items.len(), 2);
+    assert!(bundle.items.iter().any(|i| i.record_ref == small_child_ref));
+    assert!(bundle.items.iter().any(|i| i.record_ref == latest_obs_ref));
+    assert!(bundle.items.iter().all(|i| i.record_ref != big_parent_ref));
+    assert_eq!(bundle.omitted_optional_count, 1);
+    match &bundle.lineage_binding {
+        LineageBinding::Bound {
+            revisions,
+            full_lineage,
+            ..
+        } => {
+            assert!(revisions.contains(&small_child_ref));
+            assert!(revisions.contains(&big_parent_ref));
+            assert!(full_lineage.contains(&LineageKey {
+                source_id: 50,
+                cause_id: 50,
+                origin_id: 50,
+            }));
+        }
+        other => panic!("expected Bound binding, got {other:?}"),
+    }
+    let mut b_parent_blk = blocks;
+    b_parent_blk.blocked_revisions.insert(big_parent_ref);
+    assert_eq!(
+        evaluate_boundary(&BoundaryInput {
+            kind: BoundaryKind::ReadAdopt,
+            order: SerializationOrder::BlockFirst,
+            binding: bundle.lineage_binding,
+            bound_revision: Some(Revision(1)),
+            supplied_revision: Some(Revision(1)),
+            blocks: b_parent_blk,
+            goal_state: None,
+            action_state: None,
+            durable_cursor: None,
+            candidate_cursor: None,
+            is_subsequent_effect: false,
+        }),
+        BoundaryOutcome::RejectedRead {
+            reason: MemoryError::RevisionBlocked
         }
     );
 }
