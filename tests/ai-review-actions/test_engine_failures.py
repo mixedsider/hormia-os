@@ -53,6 +53,23 @@ class EngineFailure(Pipeline):
         finally:
             case.doCleanups()
 
+    def test_publisher_allows_only_fixed_response_reasons(self):
+        for reason in ("HTTP_ENCODING", "ENVELOPE_JSON", "CHOICE_SHAPE",
+                       "FINISH_LENGTH", "MESSAGE_REFUSAL"):
+            with self.subTest(reason=reason):
+                self.case({"code": "INVALID_RESPONSE", "reason": reason},
+                          f"INVALID_RESPONSE:{reason}")
+        for receipt in (
+            {"code": "INVALID_RESPONSE", "reason": CANARY},
+            {"code": "INVALID_RESPONSE", "reason": ["FINISH_LENGTH"]},
+            {"code": "INVALID_RESPONSE", "reason": "MESSAGE_SHAPE", CANARY: CANARY},
+            {"code": "INVALID_RESPONSE", "reason": "HTTP_FRAMING", "http_status": 429},
+            {"code": "HTTP_ERROR", "reason": "HTTP_ENCODING", "http_status": 429},
+            {"code": "PROVIDER_ERROR", "reason": "MESSAGE_REFUSAL"},
+        ):
+            with self.subTest():
+                self.case(receipt, "PROCESS_ERROR")
+
     def test_untrusted_child_output_or_status_is_never_reported(self):
         for receipt in (b"", CANARY.encode(), {"code": CANARY}, {"code": []},
                         {"code": "INVALID_CONFIG", "extra": CANARY},

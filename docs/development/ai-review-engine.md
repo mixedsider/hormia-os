@@ -151,7 +151,14 @@ ASCII 영숫자 묶음을 점·밑줄·하이픈 한 개로 연결한다. 앞뒤
 HTTP 200 JSON의 단일 `choices` 항목에서 `finish_reason=stop`인 `assistant` 메시지의
 문자열 `content`만 해석한다. 오류, 거절, 도구·함수 호출, 잘림, 불명확한 종료와
 비정상 JSON은 실패다. `native_finish_reason`이 null이 아닌 값으로 있으면 대소문자와
-무관하게 `stop` 또는 `end_turn`만 허용한다. 원문·추론·본문·오류·키는 출력하거나 기록하지 않는다.
+무관하게 `stop`, `end_turn`, `completed`만 허용한다. OpenRouter의 [응답 명세][1]에는
+정규화된 `stop`과 공급자의 `completed`가 함께 나온다. 이 조합을 기존 파서가 거부하는
+것은 합성 응답으로 재현했지만, #74의 실행 `52568376844`에서 확인된 것은 엔진의
+`INVALID_RESPONSE` 실패뿐이다. 그 실행의 실패 분기나 실제 응답은 확인하지 않았다.
+원문·추론·본문·오류·키는 출력하거나 기록하지 않는다.
+
+[1]: https://openrouter.ai/docs/api_reference/overview
+
 내용은 다음 필드만 있는 엄격한 JSON이다. 코드 펜스·자유 문장·추가 키도 금지한다.
 
 ```json
@@ -209,10 +216,32 @@ Reviewed-SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 | 3 | `SKIPPED` | `DISABLED` | 비활성으로 호출하지 않았다 |
 | 4 | `ERROR` | `INVALID_ARGUMENTS`, `INVALID_CONFIG`, `INVALID_INPUT`, `TIMEOUT`, `TRANSPORT_ERROR`, `HTTP_ERROR`, `RESPONSE_TOO_LARGE`, `INVALID_RESPONSE`, `INTERNAL_ERROR` | 실패를 보존하고 사람이 확인한다 |
 
+### 게시 단계 전용 실패 진단
+
+신뢰 게시자가 사용하는 `--diagnostic` 모드에서만 `INVALID_RESPONSE` 수신증에
+고정 `reason`을 붙인다. 게시자는 정확한 스키마와 허용 목록을 확인한 뒤 실패 안내에
+`INVALID_RESPONSE:<reason>`을 기록한다. 임의 필드, 값, 헤더, 본문, 예외 원문은
+기록하지 않는다. 일반 CLI 출력, 종료 코드 4, 검토 실패와 미게시는 그대로다.
+
+| 검사 경계 | 고정 사유 |
+| --- | --- |
+| HTTP | `HTTP_MEDIA_TYPE`, `HTTP_ENCODING`, `HTTP_FRAMING`, `HTTP_BODY_LENGTH` |
+| JSON과 응답 구조 | `ENVELOPE_JSON`, `ENVELOPE_SHAPE`, `CHOICES_SHAPE`, `CHOICE_SHAPE` |
+| 종료 | `FINISH_LENGTH`, `FINISH_FILTERED`, `FINISH_TOOL`, `FINISH_ERROR`, `FINISH_UNKNOWN`, `NATIVE_FINISH_UNKNOWN` |
+| 메시지 | `MESSAGE_SHAPE`, `MESSAGE_REFUSAL`, `MESSAGE_TOOL`, `MESSAGE_CONTENT` |
+
+OpenRouter의 [오류 계약][2]에 따라 HTTP 200이라도 정상 형식의 최상위 또는 단일
+choice의 오류는 `PROVIDER_ERROR`다. 응답 구조가 정상이어도 `content`가 검토 스키마를
+통과하지 못하면 `INVALID_SCHEMA`다. 어느 경우에도 결과를 게시하거나 재시도하지 않는다.
+
+[2]: https://openrouter.ai/docs/api_reference/errors-and-debugging
+
 ## 오프라인 검증과 복구
 
 ```sh
-python3 -B -m unittest discover -s tests/ai-review -v
+python3 -B -m unittest discover -s tests/ai-review
+python3 -B -m unittest discover -s tests/ai-review-actions
+python3 -B -m unittest discover -s tests/agent-policy
 git diff --check
 ```
 
