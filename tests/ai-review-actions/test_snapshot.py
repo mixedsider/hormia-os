@@ -1,9 +1,61 @@
 import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
 from support import (BASE, CANARY, FILENAME, HEAD, LEFT, MERGE, NEW, OLD, PATCH, RIGHT,
                      Pipeline, Service, entry)
 
+import snapshot
+from review_input import assemble
+from review_protocol import encode
+
 
 class Snapshot(Pipeline):
+    def test_local_exclusion_sink_distinguishes_policy_and_budget_without_serializing(self):
+        rows, after = [], {}
+        for i, (name, mode, text) in enumerate((
+            ("docs/check.md", "100644", "safe"),
+            (".github/workflows/check.yml", "100644", "safe"),
+            ("scripts/check-docs/README.md", "100644", "safe"),
+            ("scripts/check-docs/check.py", "100644", "password = " + CANARY),
+            ("tests/docs-quality/test_docs.py", "100644", "https://example.invalid/reference"),
+            ("src/link.rs", "120000", "safe"),
+            ("docs/missing.md", "100644", None),
+            ("docs/extra.md", "100644", "irrelevant"),
+        ), 1):
+            oid = str(i) * 40
+            after[name] = (mode, oid)
+            rows.append(dict(filename=name, status="added", sha=oid, additions=1, deletions=0,
+                             changes=1, patch=None if text is None else "@@ -0,0 +1 @@\n+" + text))
+        review = SimpleNamespace(base=BASE, head=HEAD, changed=len(rows), additions=len(rows), deletions=0)
+        expected = dict(base_sha=BASE, head_sha=HEAD, base_docs=[], coverage={
+            "complete": False, "total_files": len(rows),
+        }, files=[dict(path="docs/check.md", status="added", kind="text", patch=rows[0]["patch"],
+                       additions=1, deletions=0)])
+        reasons = []
+        with (patch.object(snapshot, "comparison", return_value=(rows, {}, after)),
+              patch.object(snapshot, "MAX_INPUT", len(encode(expected)))):
+            captured = snapshot.build(None, review, on_excluded=reasons.append)
+            self.assertEqual(captured, expected)
+            self.assertEqual(snapshot.build(None, review), expected)
+        self.assertEqual(reasons, ["PATH_POLICY", "PATH_POLICY", "TEXT_POLICY", "TEXT_POLICY",
+                                   "UNSUPPORTED_CHANGE", "PATCH_MISSING", "SNAPSHOT_TOO_LARGE"])
+        assembled = assemble(encode(captured), HEAD, BASE)
+        self.assertEqual(assembled.right, {"docs/check.md": {1}})
+        self.assertFalse(assembled.complete)
+        self.assertEqual(assembled.total, len(rows))
+
+    def test_exclusion_sink_stays_empty_when_comparison_totals_disagree(self):
+        row = dict(filename=FILENAME, status="modified", sha=NEW, additions=1,
+                   deletions=1, changes=2, patch=None)
+        review = SimpleNamespace(base=BASE, head=HEAD, changed=1, additions=0, deletions=1)
+        before, after = {FILENAME: ("100644", OLD)}, {FILENAME: ("100644", NEW)}
+        reasons = []
+        with (patch.object(snapshot, "comparison", return_value=([row], before, after)),
+              self.assertRaises(ValueError)):
+            snapshot.build(None, review, on_excluded=reasons.append)
+        self.assertEqual(reasons, [])
+
     def test_merge_base_and_head_trees_not_tip_or_mutable_pull_files(self):
         self.assertEqual(self.through("engine"), 0)
         reads = [(path, query) for method, path, query in self.gh.calls if method == "GET"]

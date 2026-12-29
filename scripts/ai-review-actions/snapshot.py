@@ -1,7 +1,7 @@
 """Build the bounded, public subset of an immutable three-dot comparison."""
 
 from github_api import number, require, sha
-from review_input import MAX_COUNT, MAX_INPUT, right_lines
+from review_input import MAX_COUNT, MAX_INPUT, review_evidence
 from review_protocol import encode
 
 TYPES = {"040000": "tree", "100644": "blob", "100755": "blob",
@@ -39,11 +39,13 @@ def comparison(api, review):
     return diff["files"], tree(api, merge), tree(api, review.head)
 
 
-def build(api, review):
+def build(api, review, *, on_excluded=None):
+    """Optionally deliver fixed reasons to a local sink after snapshot validation."""
     rows, before, after = comparison(api, review)
     # No unreported changes, even if the API happens to return the expected count.
     remaining = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
     files = []
+    exclusions = []
     added = deleted = 0
     data = {"base_sha": review.base, "head_sha": review.head, "base_docs": [], "files": files,
             "coverage": {"complete": False, "total_files": review.changed}}
@@ -68,17 +70,28 @@ def build(api, review):
         added += plus
         deleted += minus
         if (status not in ("added", "modified") or right[0] not in ("100644", "100755")
-                or (left and left[0] != right[0]) or not isinstance(row.get("patch"), str)):
+                or (left and left[0] != right[0])):
+            exclusions.append("UNSUPPORTED_CHANGE")
             continue
-        file = {"path": path, "status": status, "kind": "text", "patch": row["patch"],
+        patch = row.get("patch")
+        file = {"path": path, "status": status, "kind": "text",
+                "patch": patch if isinstance(patch, str) else None,
                 "additions": plus, "deletions": minus}
         # Reuse the engine's path, sensitivity, hunk, RIGHT and line-count checks
         # before even writing the candidate file to the runner's private input.
-        if right_lines(file):
-            cost = len(encode(file)) + int(bool(files))
-            if size + cost <= MAX_INPUT:
-                size += cost
-                files.append(file)
+        _, reason = review_evidence(file)
+        if reason is not None:
+            exclusions.append(reason)
+            continue
+        cost = len(encode(file)) + int(bool(files))
+        if size + cost > MAX_INPUT:
+            exclusions.append("SNAPSHOT_TOO_LARGE")
+            continue
+        size += cost
+        files.append(file)
     require(not remaining and (added, deleted) == (review.additions, review.deletions))
     data["coverage"]["complete"] = len(files) == review.changed
+    if on_excluded is not None:
+        for reason in exclusions:
+            on_excluded(reason)
     return data

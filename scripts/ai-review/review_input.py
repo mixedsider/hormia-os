@@ -64,13 +64,26 @@ HUNK = re.compile(rf"@@ -{NUMBER}(?:,{NUMBER})? \+{NUMBER}(?:,{NUMBER})? @@(?: .
 NO_NEWLINE = r"\ No newline at end of file"
 
 
-def right_lines(file):
+def review_evidence(file):
+    """Return RIGHT lines and the first fixed exclusion reason, never input text."""
+    if file["kind"] != "text" or file["status"] not in ("added", "modified"):
+        return set(), "UNSUPPORTED_CHANGE"
+    if not safe_path(file["path"]):
+        return set(), "PATH_POLICY"
     patch = file.get("patch")
-    if (file["kind"] != "text" or file["status"] not in ("added", "modified")
-            or not safe_path(file["path"]) or not patch or len(patch.encode()) > MAX_PATCH
-            or not safe_text(patch)):
-        return set()
+    if not patch:
+        return set(), "PATCH_MISSING"
+    if len(patch.encode()) > MAX_PATCH:
+        return set(), "PATCH_TOO_LARGE"
+    if not safe_text(patch):
+        return set(), "TEXT_POLICY"
+    right = _parse_right_lines(file, patch)
+    if right is None:
+        return set(), "PATCH_INVALID"
+    return right, None if right else "NO_RIGHT_LINES"
 
+
+def _parse_right_lines(file, patch):
     old = new = added = deleted = 0
     right = set()
     rows = deque(patch.removesuffix("\n").split("\n"))
@@ -78,20 +91,20 @@ def right_lines(file):
     while rows:
         match = HUNK.fullmatch(rows.popleft())
         if at_eof or not match:
-            return set()
+            return None
         start, before, target, after = (int(n) if n is not None else 1 for n in match.groups())
         left = start - (before != 0)
         pos = target - (after != 0)
         if (left < old or left - old != pos - new or left + before > MAX_COUNT
                 or pos + after > MAX_COUNT or (file["status"] == "added" and (before or left))):
-            return set()
+            return None
         old, new = left, pos
         changes = added + deleted
         while before or after:
             row = rows.popleft() if rows else ""
             if (not row or row[0] not in " +-"
                     or row.startswith(("--- ", "+++ ", "---\t", "+++\t"))):
-                return set()
+                return None
             if row[0] != "+":
                 before -= 1
                 old += 1
@@ -99,7 +112,7 @@ def right_lines(file):
                 after -= 1
                 new += 1
             if before < 0 or after < 0:
-                return set()
+                return None
             if row[0] == "+":
                 added += 1
                 right.add(new)
@@ -109,14 +122,18 @@ def right_lines(file):
                 # This side must end here. A final deletion may still be
                 # followed by the replacement lines on the RIGHT.
                 if before or (row[0] != "-" and after):
-                    return set()
+                    return None
                 rows.popleft()
                 at_eof = True
         if changes == added + deleted:
-            return set()
+            return None
     if added != file["additions"] or deleted != file["deletions"]:
-        return set()
+        return None
     return right
+
+
+def right_lines(file):
+    return review_evidence(file)[0]
 
 
 @dataclass
