@@ -344,6 +344,8 @@ pub fn check_effect_window(
 /// `reserved_emergency_budget` is enforced against ordinary requests (`P2..P4` and
 /// pending-outcome entries) while `emergency_evals_used < reserved_emergency_evaluations`
 /// via `max(pool.protected_emergency, config.reserved_emergency_budget)` per dimension.
+/// When `reserved_emergency_evaluations == 0`, `reserved_emergency_budget` must be
+/// `Budget::default()` or admission fails closed with [`Error::Budget`].
 /// `queue_review_interval_ms` is a caller-supplied scheduling interval used externally
 /// (for example by the cycle loop) to compute `ReviewScheduleInputs::queue_review_at_ms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,38 +517,63 @@ pub struct IngestionResult {
 
 /// Strip transport receipts, deduplicate identical canonical bodies, and quarantine
 /// both sides of any same-key canonical conflict.
+///
+/// Grouping by [`CanonicalObservationKey`] before classification guarantees that
+/// `accepted`, `quarantined`, `quarantined_targets`, and `deduplicated_count` are all
+/// independent of input arrival order. Conflicting keys contribute `0` to
+/// `deduplicated_count`.
 pub fn ingest_observations(records: &[ObservationRecord]) -> IngestionResult {
+    struct KeyGroup {
+        first: CanonicalObservation,
+        count: usize,
+        conflicted: bool,
+        targets: BTreeSet<(CanonicalTarget, FactTopic)>,
+    }
+
+    let mut groups: BTreeMap<CanonicalObservationKey, KeyGroup> = BTreeMap::new();
+    for record in records {
+        let canon = CanonicalObservation::from_record(record);
+        let key = canon.key;
+        let target_topic = (CanonicalTarget::from(canon.target), canon.topic());
+        if let Some(group) = groups.get_mut(&key) {
+            group.count += 1;
+            group.targets.insert(target_topic);
+            if group.first != canon {
+                group.conflicted = true;
+            }
+        } else {
+            let mut targets = BTreeSet::new();
+            targets.insert(target_topic);
+            groups.insert(
+                key,
+                KeyGroup {
+                    first: canon,
+                    count: 1,
+                    conflicted: false,
+                    targets,
+                },
+            );
+        }
+    }
+
     let mut accepted: BTreeMap<CanonicalObservationKey, CanonicalObservation> = BTreeMap::new();
     let mut quarantined: BTreeMap<CanonicalObservationKey, QuarantineRecord> = BTreeMap::new();
     let mut quarantined_targets: BTreeSet<(CanonicalTarget, FactTopic)> = BTreeSet::new();
     let mut deduplicated_count = 0usize;
 
-    for record in records {
-        let canon = CanonicalObservation::from_record(record);
-        let key = canon.key;
-        if quarantined.contains_key(&key) {
-            quarantined_targets.insert((CanonicalTarget::from(canon.target), canon.topic()));
-            continue;
-        }
-        if let Some(existing) = accepted.get(&key) {
-            if existing == &canon {
-                deduplicated_count += 1;
-            } else {
-                let removed = accepted.remove(&key);
-                if let Some(prev) = removed {
-                    quarantined_targets.insert((CanonicalTarget::from(prev.target), prev.topic()));
-                }
-                quarantined_targets.insert((CanonicalTarget::from(canon.target), canon.topic()));
-                quarantined.insert(
+    for (key, group) in groups {
+        if group.conflicted {
+            quarantined_targets.extend(group.targets);
+            quarantined.insert(
+                key,
+                QuarantineRecord {
                     key,
-                    QuarantineRecord {
-                        key,
-                        reason: QuarantineReason::BodyConflict,
-                    },
-                );
-            }
+                    reason: QuarantineReason::BodyConflict,
+                },
+            );
         } else {
-            accepted.insert(key, canon);
+            deduplicated_count += group.count.saturating_sub(1);
+            accepted.insert(key, group.first);
         }
     }
 
@@ -579,9 +606,9 @@ pub enum FactResolution {
 /// [`FactResolution::Conflict`] if fresh matching observations carry more than one
 /// distinct `time_unit_ms` (checked before per-source latest selection so a fine-grained
 /// reading cannot overwrite a coarse-grained one). `last_processed_at` acts as a global
-/// `(target, topic)` watermark and must be reset by the caller on reboot. Differing
-/// `ScheduledConsumption { at, bytes }` entries on the same `(target, topic)` hold as
-/// [`FactResolution::Conflict`].
+/// `(target, topic)` watermark owned by the `cycle` orchestrator and must be reset on
+/// reboot. Differing `ScheduledConsumption { at, bytes }` entries on the same
+/// `(target, topic)` hold as [`FactResolution::Conflict`].
 pub fn resolve_latest_fact(
     ingestion: &IngestionResult,
     target: Target,
@@ -654,7 +681,8 @@ pub fn resolve_latest_fact(
     }
 
     let fact = retained[0].fact;
-    let independent_support = count_independent_support(&retained);
+    let context: Vec<CanonicalObservation> = ingestion.accepted.values().cloned().collect();
+    let independent_support = count_independent_support_with_context(&retained, &context);
     FactResolution::Agreed {
         fact,
         supporting: retained,
@@ -668,6 +696,7 @@ struct MergedSupportNode<'a> {
     lineage: BTreeSet<CanonicalObservationKey>,
     body: &'a CanonicalObservation,
     conflicted: bool,
+    is_candidate: bool,
 }
 
 struct CausalClosure {
@@ -767,24 +796,42 @@ fn greedy_min_degree_independent_set(adj: &[Vec<bool>]) -> usize {
 
 /// Count mutually independent supporting observations (`D03`, `D04`, `D15`, `X18`).
 ///
-/// - Duplicate keys with differing canonical fields are handled deterministically
-///   regardless of slice order by downgrading the key to `fault_domain: None` and
-///   unioning all observed `lineage` entries.
-/// - Computes transitive ancestor closure across all observations in the slice
-///   (including `fault_domain: None` and downgraded intermediaries) over `key` and
-///   `cause_id` links, checking overlap on effective keys, `cause_id`s, forwarded
-///   `source_id`s, and `fault_domain`s.
-/// - Uses exact backtracking up to `EXACT_MIS_LIMIT` (24) known-domain observations;
-///   above 24, uses a deterministic min-degree greedy lower bound (ties broken by
+/// Convenience wrapper that uses `observations` itself as the lineage-tracking context.
+/// When voting observations have been filtered (for example per-source latest or direct
+/// readings only), call [`count_independent_support_with_context`] with the full accepted
+/// observation set as `context` so intermediate lineage links are never dropped.
+pub fn count_independent_support(observations: &[CanonicalObservation]) -> usize {
+    count_independent_support_with_context(observations, observations)
+}
+
+/// Count mutually independent `candidates` while tracking transitive lineage through
+/// the full `context` observation set (including superseded, expired, cross-topic, or
+/// non-direct intermediaries).
+///
+/// - Duplicate keys with differing canonical fields anywhere in `candidates ∪ context`
+///   are handled deterministically regardless of slice order by downgrading the key to
+///   `fault_domain: None` and unioning all observed `lineage` entries.
+/// - Only non-conflicted candidate observations with `fault_domain: Some(_)` enter the
+///   independent-set graph; context-only observations link dependencies without voting.
+/// - Uses exact backtracking up to `EXACT_MIS_LIMIT` (24) known-domain candidates; above
+///   24, uses a deterministic min-degree greedy lower bound (ties broken by
 ///   [`CanonicalObservationKey`]) plus an exact pair check, so the result never
 ///   overcounts and is exact on the `0 / 1 / >= 2` drive thresholds and star/multi-hub
 ///   graphs.
-pub fn count_independent_support(observations: &[CanonicalObservation]) -> usize {
+pub fn count_independent_support_with_context(
+    candidates: &[CanonicalObservation],
+    context: &[CanonicalObservation],
+) -> usize {
     let mut merged: BTreeMap<CanonicalObservationKey, MergedSupportNode<'_>> = BTreeMap::new();
-    for obs in observations {
+    for (obs, is_candidate) in candidates
+        .iter()
+        .map(|o| (o, true))
+        .chain(context.iter().map(|o| (o, false)))
+    {
         let obs_lineage: BTreeSet<CanonicalObservationKey> =
             obs.provenance.lineage.iter().copied().collect();
         if let Some(entry) = merged.get_mut(&obs.key) {
+            entry.is_candidate |= is_candidate;
             if entry.conflicted {
                 entry.lineage.extend(obs_lineage);
             } else if !canonical_body_matches(entry.body, &entry.lineage, obs, &obs_lineage) {
@@ -801,6 +848,7 @@ pub fn count_independent_support(observations: &[CanonicalObservation]) -> usize
                     lineage: obs_lineage,
                     body: obs,
                     conflicted: false,
+                    is_candidate,
                 },
             );
         }
@@ -813,11 +861,15 @@ pub fn count_independent_support(observations: &[CanonicalObservation]) -> usize
     let known_indices: Vec<usize> = nodes
         .iter()
         .enumerate()
-        .filter(|(_, node)| node.fault_domain.is_some())
+        .filter(|(_, node)| node.is_candidate && !node.conflicted && node.fault_domain.is_some())
         .map(|(idx, _)| idx)
         .collect();
     if known_indices.is_empty() {
-        return usize::from(nodes.iter().any(|node| !node.conflicted));
+        return usize::from(
+            nodes
+                .iter()
+                .any(|node| node.is_candidate && !node.conflicted),
+        );
     }
 
     let m = nodes.len();
@@ -1227,9 +1279,9 @@ impl SupportProposition {
 
 /// Input bundle for evaluating a single drive against the top-down 6-row table.
 ///
-/// `last_processed_at` is a global `(target, topic)` watermark; callers must reset it
-/// on reboot and note that advancing it past a still-fresh sample from another source
-/// excludes older samples.
+/// `last_processed_at` is a global `(target, topic)` watermark owned by the `cycle`
+/// orchestrator; it must be reset on reboot and advancing it past a still-fresh sample
+/// from another source excludes older samples.
 #[derive(Clone, Debug)]
 pub struct DriveEvalInput<'a> {
     pub outcome_key: OutcomeKey,
@@ -1552,7 +1604,9 @@ pub fn evaluate_drive(input: DriveEvalInput<'_>) -> DriveDecision {
         output,
         requires_recheck_before_start,
     ) = if is_imminent_direct {
-        let direct_count = count_independent_support(&direct_supporting);
+        let context: Vec<CanonicalObservation> =
+            input.ingestion.accepted.values().cloned().collect();
+        let direct_count = count_independent_support_with_context(&direct_supporting, &context);
         let direct_interval = union_validity(&direct_supporting, now.boot_id);
         (
             direct_supporting,
@@ -2352,6 +2406,11 @@ fn effective_ordinary_available(
 }
 
 fn ordinary_eval_cap(config: &WindowConfig, snapshot: &EvalUsageSnapshot) -> Result<u64, Error> {
+    if config.reserved_emergency_evaluations == 0
+        && config.reserved_emergency_budget != Budget::default()
+    {
+        return Err(Error::Budget);
+    }
     let ordinary_cap = config
         .max_evaluations
         .checked_sub(config.reserved_emergency_evaluations)
@@ -2490,6 +2549,11 @@ fn check_outcome_slot(
 /// This function does not receive a [`WorkWindow`]; callers (for example the cycle
 /// orchestrator) must enforce window bounds via [`check_effect_window`] or
 /// [`evaluate_drive`] alongside admission.
+///
+/// Fresh admissions must reserve exactly `1` evaluation (`request_budget.evaluations == 1`);
+/// `ContinueExisting` adds `0` evaluations (`request_budget.evaluations == 0`).
+/// Exploration requests (`is_exploration == true`) require a bound `OutcomeKey` (`K`) and
+/// check both `purpose_budget` and `outcome_budget` even with a zero-delta budget request.
 pub fn admit_evaluation(
     req: &EvalRequest,
     config: Option<&WindowConfig>,
@@ -2509,6 +2573,7 @@ pub fn admit_evaluation(
         if req.outcome_key != orig.outcome_key
             || req.priority != orig.priority
             || req.request_budget.evaluations != 0
+            || (orig.outcome_key.is_none() && req.is_exploration)
         {
             return Err(Error::Invalid);
         }
@@ -2522,7 +2587,7 @@ pub fn admit_evaluation(
             check_and_advance_exploration(req.is_exploration, req.now, config, snapshot)?;
         let uses_emergency_reserve = if orig.outcome_key.is_some() {
             let outcome_budget = snapshot.outcome_budget.ok_or(Error::Budget)?;
-            if req.request_budget != Budget::default() {
+            if req.request_budget != Budget::default() || req.is_exploration {
                 let purpose_uses_emergency = check_pool_for_priority(
                     purpose_budget,
                     orig.priority,
@@ -2560,7 +2625,7 @@ pub fn admit_evaluation(
         });
     }
 
-    if req.request_budget.evaluations == 0 {
+    if req.request_budget.evaluations != 1 {
         return Err(Error::Invalid);
     }
 
@@ -2597,15 +2662,16 @@ pub fn admit_evaluation(
             settlement: SettlementPlan::LinkedToOutcome(outcome_key),
         })
     } else {
-        let new_explorations_used =
-            check_and_advance_exploration(req.is_exploration, req.now, config, snapshot)?;
+        if req.is_exploration {
+            return Err(Error::Invalid);
+        }
         // Pending outcome entry may only draw from the purpose ordinary share
         // so protected emergency budget cannot be drained before K is known.
         check_pool_ordinary(purpose_budget, req.request_budget, config, snapshot)?;
         Ok(EvalAdmission::AdmittedPendingOutcome {
             eval_id: req.eval_id,
             reserved: req.request_budget,
-            new_explorations_used,
+            new_explorations_used: snapshot.explorations_used,
             settlement: SettlementPlan::PurposeOrdinaryOnly,
         })
     }
@@ -2616,7 +2682,11 @@ pub fn admit_evaluation(
 /// Pending-outcome entries were admitted solely against `purpose_budget`'s ordinary
 /// share, so late binding checks only `K`'s ordinary evaluation cap and ordinary budget
 /// pool regardless of `_priority`. It never consumes `K`'s emergency slot or emergency
-/// cost reserve.
+/// cost reserve, and rejection leaves `K` untouched.
+///
+/// This function is stateless: the caller/broker is responsible for proving that `eval_id`
+/// was previously admitted as a pending-outcome `1`-evaluation reservation against
+/// `purpose_budget`'s ordinary share before calling late bind.
 pub fn bind_outcome_after_entry(
     eval_id: EvaluationId,
     outcome_key: OutcomeKey,
@@ -2632,7 +2702,7 @@ pub fn bind_outcome_after_entry(
         outcome_cost_delta: 0,
         emergency_reserve_touched: false,
     };
-    if eval_id.purpose_id != outcome_key.purpose_id || reserved.evaluations == 0 {
+    if eval_id.purpose_id != outcome_key.purpose_id || reserved.evaluations != 1 {
         return Err(reject(Error::Invalid));
     }
     let config = config.ok_or_else(|| reject(Error::Budget))?;
@@ -2667,6 +2737,10 @@ pub fn bind_outcome_after_entry(
 }
 
 /// Pure settlement computation keeping unknown pending amounts reserved (`D16`, `X20 C`).
+///
+/// `charged` equals `actual_measured + unknown_pending`. `retained_unknown` mirrors
+/// `unknown_pending` for reconciliation and must not be billed a second time on top of
+/// `charged`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SettlementResult {
     pub eval_id: EvaluationId,
@@ -2680,6 +2754,8 @@ pub struct SettlementResult {
 /// Settle an admitted evaluation without refunding entry counts, releasing unknown
 /// amounts, or accepting measured/unknown tokens when no model ran.
 ///
+/// `charged` already includes `unknown_pending` (`charged = actual_measured + unknown_pending`),
+/// so callers/brokers must not add `retained_unknown` on top of `charged`.
 /// This function is stateless; callers/brokers must enforce settle-once idempotency.
 pub fn settle_evaluation(
     eval_id: EvaluationId,

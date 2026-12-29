@@ -4790,3 +4790,476 @@ fn r3_counter_consistency_zero_delta_rebind_settle_overflow_and_proposal_checks(
         ProposalRejectionReason::InvalidObservationValidity
     );
 }
+
+#[test]
+fn r4_codex_review_pre_k_exploration_lineage_context_eval_count_and_dedup_determinism() {
+    let config = WindowConfig {
+        reserved_emergency_budget: Budget {
+            tokens: 100,
+            ..Budget::default()
+        },
+        ..fixture_config(2)
+    };
+    let eval_id = EvaluationId {
+        purpose_id: OUTCOME_K.purpose_id,
+        evaluation_id: 88,
+    };
+    let healthy_pool = budget_pool(100_000, 0, 0, config.reserved_emergency_budget);
+    let base_snap = EvalUsageSnapshot {
+        purpose_budget: Some(healthy_pool),
+        outcome_budget: Some(healthy_pool),
+        outcome_evals_used: 0,
+        emergency_evals_used: 0,
+        explorations_used: 0,
+        backoff_until: None,
+        existing_eval_ids: BTreeMap::new(),
+        counter_key: Some(OUTCOME_K.logical_counter_key()),
+    };
+
+    // 1. P1 (Evaluation budget): pre-K exploration is disallowed; rule evaluation only before K is bound.
+    assert_eq!(
+        admit_evaluation(
+            &EvalRequest {
+                eval_id,
+                outcome_key: None,
+                priority: Priority::P4Exploration,
+                request_budget: one_eval_budget(),
+                is_exploration: true,
+                permitted: true,
+                control_state: ControlState::Running,
+                now: Some(s(1, 50)),
+            },
+            Some(&config),
+            &base_snap,
+        ),
+        Err(Error::Invalid)
+    );
+    let pending_existing = BTreeMap::from([(
+        eval_id,
+        ExistingEvalRecord {
+            outcome_key: None,
+            priority: Priority::P3Improvement,
+        },
+    )]);
+    assert_eq!(
+        admit_evaluation(
+            &EvalRequest {
+                eval_id,
+                outcome_key: None,
+                priority: Priority::P3Improvement,
+                request_budget: Budget::default(),
+                is_exploration: true,
+                permitted: true,
+                control_state: ControlState::Running,
+                now: Some(s(1, 50)),
+            },
+            Some(&config),
+            &EvalUsageSnapshot {
+                existing_eval_ids: pending_existing,
+                outcome_budget: None,
+                counter_key: None,
+                ..base_snap.clone()
+            },
+        ),
+        Err(Error::Invalid)
+    );
+
+    // Pre-K rule eval -> late bind -> post-bind exploration checks BOTH purpose and outcome pools (even zero-delta).
+    let pending_ok = admit_evaluation(
+        &EvalRequest {
+            eval_id,
+            outcome_key: None,
+            priority: Priority::P3Improvement,
+            request_budget: one_eval_budget(),
+            is_exploration: false,
+            permitted: true,
+            control_state: ControlState::Running,
+            now: Some(s(1, 50)),
+        },
+        Some(&config),
+        &EvalUsageSnapshot {
+            outcome_budget: None,
+            counter_key: None,
+            ..base_snap.clone()
+        },
+    )
+    .expect("pre-K rule evaluation succeeds");
+    assert!(matches!(
+        pending_ok,
+        EvalAdmission::AdmittedPendingOutcome { .. }
+    ));
+
+    let bound_ok = bind_outcome_after_entry(
+        eval_id,
+        OUTCOME_K,
+        Priority::P3Improvement,
+        one_eval_budget(),
+        Some(&config),
+        &base_snap,
+    )
+    .expect("late bind within K ordinary limit succeeds");
+    assert!(!bound_ok.uses_emergency_reserve);
+
+    let full_k_snap = EvalUsageSnapshot {
+        outcome_evals_used: config.max_evaluations - config.reserved_emergency_evaluations,
+        ..base_snap.clone()
+    };
+    let late_rej = bind_outcome_after_entry(
+        eval_id,
+        OUTCOME_K,
+        Priority::P1Urgent,
+        one_eval_budget(),
+        Some(&config),
+        &full_k_snap,
+    )
+    .unwrap_err();
+    assert_eq!(late_rej.error, Error::Budget);
+    assert_eq!(late_rej.outcome_evals_delta, 0);
+    assert!(!late_rej.emergency_reserve_touched);
+
+    let bound_existing = BTreeMap::from([(
+        eval_id,
+        ExistingEvalRecord {
+            outcome_key: Some(OUTCOME_K),
+            priority: Priority::P3Improvement,
+        },
+    )]);
+    let exhausted_ordinary_pool = BudgetPool {
+        total: Budget {
+            tokens: 100,
+            ..all_budget(1_000)
+        },
+        used: Budget {
+            tokens: 10,
+            ..Budget::default()
+        },
+        pending_reserved: Budget::default(),
+        protected_emergency: Budget {
+            tokens: 100,
+            ..Budget::default()
+        },
+    };
+    let exp_req = EvalRequest {
+        eval_id,
+        outcome_key: Some(OUTCOME_K),
+        priority: Priority::P3Improvement,
+        request_budget: Budget::default(),
+        is_exploration: true,
+        permitted: true,
+        control_state: ControlState::Running,
+        now: Some(s(1, 50)),
+    };
+    assert_eq!(
+        admit_evaluation(
+            &exp_req,
+            Some(&config),
+            &EvalUsageSnapshot {
+                purpose_budget: Some(exhausted_ordinary_pool),
+                outcome_budget: Some(healthy_pool),
+                outcome_evals_used: 1,
+                existing_eval_ids: bound_existing.clone(),
+                ..base_snap.clone()
+            },
+        ),
+        Err(Error::Budget)
+    );
+    assert_eq!(
+        admit_evaluation(
+            &exp_req,
+            Some(&config),
+            &EvalUsageSnapshot {
+                purpose_budget: Some(healthy_pool),
+                outcome_budget: Some(exhausted_ordinary_pool),
+                outcome_evals_used: 1,
+                existing_eval_ids: bound_existing.clone(),
+                ..base_snap.clone()
+            },
+        ),
+        Err(Error::Budget)
+    );
+    assert!(matches!(
+        admit_evaluation(
+            &exp_req,
+            Some(&config),
+            &EvalUsageSnapshot {
+                purpose_budget: Some(healthy_pool),
+                outcome_budget: Some(healthy_pool),
+                outcome_evals_used: 1,
+                existing_eval_ids: bound_existing.clone(),
+                ..base_snap.clone()
+            },
+        ),
+        Ok(EvalAdmission::ContinueExisting {
+            new_evaluation_count: 0,
+            new_explorations_used: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        admit_evaluation(
+            &exp_req,
+            Some(&config),
+            &EvalUsageSnapshot {
+                purpose_budget: Some(healthy_pool),
+                outcome_budget: Some(healthy_pool),
+                outcome_evals_used: 1,
+                explorations_used: config.max_explorations,
+                existing_eval_ids: bound_existing.clone(),
+                ..base_snap.clone()
+            },
+        ),
+        Err(Error::Budget)
+    );
+    assert_eq!(
+        admit_evaluation(
+            &EvalRequest {
+                eval_id: EvaluationId {
+                    purpose_id: OUTCOME_K.purpose_id,
+                    evaluation_id: 89,
+                },
+                outcome_key: Some(OUTCOME_K),
+                priority: Priority::P3Improvement,
+                request_budget: one_eval_budget(),
+                is_exploration: false,
+                permitted: true,
+                control_state: ControlState::Running,
+                now: Some(s(1, 50)),
+            },
+            Some(&config),
+            &full_k_snap,
+        ),
+        Err(Error::Budget)
+    );
+
+    // 2. P1 (Independence): intermediate lineage dropped by per-source latest or expiry still links X and Y -> Clue(1).
+    let root_r = CanonicalObservationKey {
+        source_id: 9,
+        cause_id: 90,
+        observation_id: 1,
+    };
+    let mut mid_superseded = free_obs(3, 30, 1, 10, FREE_6G, Some(3), 1);
+    mid_superseded.delivery.body.valid_until = s(1, 80);
+    mid_superseded.provenance.lineage = vec![root_r];
+    let mid_key = CanonicalObservationKey::from(mid_superseded.delivery.body.key);
+    let mut mid_newer = free_obs(3, 31, 2, 50, FREE_3G, Some(3), 1);
+    mid_newer.provenance.lineage = vec![root_r];
+    let mut obs_x = free_obs(1, 10, 1, 50, FREE_3G, Some(1), 1);
+    obs_x.provenance.lineage = vec![mid_key];
+    let mut obs_y = free_obs(2, 20, 1, 50, FREE_3G, Some(2), 1);
+    obs_y.provenance.lineage = vec![root_r];
+    let ing_sup = ingest_observations(&[mid_superseded, mid_newer, obs_x.clone(), obs_y.clone()]);
+    assert!(matches!(
+        resolve_latest_fact(
+            &ing_sup,
+            TARGET_VOL,
+            FactTopic::FreeSpace,
+            Some(s(1, 50)),
+            None,
+            Some(1),
+        ),
+        FactResolution::Agreed {
+            independent_support: 1,
+            ..
+        }
+    ));
+    let dec_sup = evaluate_drive(DriveEvalInput {
+        outcome_key: OUTCOME_K,
+        drive: Drive::Responsibility,
+        target: TARGET_VOL,
+        fact_topic: FactTopic::FreeSpace,
+        proposition: SupportProposition::CurrentShortfall {
+            required_bytes: REQUIRED_5G,
+        },
+        ingestion: &ing_sup,
+        now: Some(s(1, 50)),
+        last_clock: None,
+        last_processed_at: None,
+        expected_clock_id: Some(1),
+        window: WorkWindow {
+            boot_id: 1,
+            start_ms: 0,
+            deadline_ms: 100_000,
+            emergency_window_ms: 10_000,
+        },
+        control_state: ControlState::Running,
+        withdrawal: None,
+        gate: DriveGate::Standard,
+        previous: PreviousDriveState {
+            stage: DriveStage::None,
+            valid_interval: None,
+            binding: None,
+        },
+        purpose_version: 1,
+        policy_version: 1,
+        rule_version: 1,
+    });
+    assert_eq!(dec_sup.stage, DriveStage::Clue);
+    assert_eq!(dec_sup.independent_support, 1);
+
+    // Same check when the intermediate observation is expired AND in is_imminent_direct.
+    let mut mid_expired = free_obs(4, 40, 1, 10, FREE_6G, Some(4), 1);
+    mid_expired.delivery.body.valid_until = s(1, 20);
+    mid_expired.provenance.lineage = vec![root_r];
+    let mut obs_x2 = free_obs(1, 11, 1, 50, FREE_3G, Some(1), 1);
+    obs_x2.provenance.lineage = vec![CanonicalObservationKey::from(mid_expired.delivery.body.key)];
+    let ing_exp = ingest_observations(&[mid_expired, obs_x2, obs_y]);
+    let dec_imm = evaluate_drive(DriveEvalInput {
+        outcome_key: OUTCOME_K,
+        drive: Drive::Prevention,
+        target: TARGET_VOL,
+        fact_topic: FactTopic::FreeSpace,
+        proposition: SupportProposition::CurrentShortfall {
+            required_bytes: REQUIRED_5G,
+        },
+        ingestion: &ing_exp,
+        now: Some(s(1, 50)),
+        last_clock: None,
+        last_processed_at: None,
+        expected_clock_id: Some(1),
+        window: WorkWindow {
+            boot_id: 1,
+            start_ms: 0,
+            deadline_ms: 55_000,
+            emergency_window_ms: 10_000,
+        },
+        control_state: ControlState::Running,
+        withdrawal: None,
+        gate: DriveGate::Standard,
+        previous: PreviousDriveState {
+            stage: DriveStage::None,
+            valid_interval: None,
+            binding: None,
+        },
+        purpose_version: 1,
+        policy_version: 1,
+        rule_version: 1,
+    });
+    assert_eq!(dec_imm.stage, DriveStage::Active);
+    assert_eq!(dec_imm.reason, StageReason::ImminentDirect);
+    assert_eq!(dec_imm.independent_support, 1);
+
+    // 3. P2 (Evaluation count): fresh admit and late bind require exactly 1 evaluation; continuation requires 0.
+    let two_evals = Budget {
+        evaluations: 2,
+        ..Budget::default()
+    };
+    assert_eq!(
+        admit_evaluation(
+            &EvalRequest {
+                eval_id,
+                outcome_key: Some(OUTCOME_K),
+                priority: Priority::P3Improvement,
+                request_budget: two_evals,
+                is_exploration: false,
+                permitted: true,
+                control_state: ControlState::Running,
+                now: Some(s(1, 50)),
+            },
+            Some(&config),
+            &base_snap,
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        admit_evaluation(
+            &EvalRequest {
+                eval_id,
+                outcome_key: None,
+                priority: Priority::P3Improvement,
+                request_budget: two_evals,
+                is_exploration: false,
+                permitted: true,
+                control_state: ControlState::Running,
+                now: Some(s(1, 50)),
+            },
+            Some(&config),
+            &base_snap,
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        bind_outcome_after_entry(
+            eval_id,
+            OUTCOME_K,
+            Priority::P3Improvement,
+            two_evals,
+            Some(&config),
+            &base_snap,
+        )
+        .unwrap_err()
+        .error,
+        Error::Invalid
+    );
+    assert_eq!(
+        admit_evaluation(
+            &EvalRequest {
+                request_budget: one_eval_budget(),
+                is_exploration: false,
+                ..exp_req.clone()
+            },
+            Some(&config),
+            &EvalUsageSnapshot {
+                outcome_evals_used: 1,
+                existing_eval_ids: bound_existing.clone(),
+                ..base_snap.clone()
+            },
+        ),
+        Err(Error::Invalid)
+    );
+    assert!(matches!(
+        admit_evaluation(
+            &EvalRequest {
+                request_budget: Budget::default(),
+                is_exploration: false,
+                ..exp_req
+            },
+            Some(&config),
+            &EvalUsageSnapshot {
+                outcome_evals_used: 1,
+                existing_eval_ids: bound_existing,
+                ..base_snap.clone()
+            },
+        ),
+        Ok(EvalAdmission::ContinueExisting {
+            new_evaluation_count: 0,
+            ..
+        })
+    ));
+
+    // 4. Low (Determinism): deduplicated_count is permutation-invariant across conflicting same-key batches.
+    let a = free_obs(7, 70, 1, 50, FREE_3G, Some(7), 1);
+    let b = free_obs(7, 70, 1, 50, FREE_6G, Some(7), 1);
+    let r_aab = ingest_observations(&[a.clone(), a.clone(), b.clone()]);
+    let r_aba = ingest_observations(&[a.clone(), b.clone(), a.clone()]);
+    let r_baa = ingest_observations(&[b, a.clone(), a]);
+    assert_eq!(r_aab, r_aba);
+    assert_eq!(r_aba, r_baa);
+    assert_eq!(r_aab.deduplicated_count, 0);
+
+    // 5. Contract consistency: reserved_emergency_evaluations == 0 requires empty reserved_emergency_budget.
+    let bad_reserve_cfg = WindowConfig {
+        reserved_emergency_evaluations: 0,
+        reserved_emergency_budget: Budget {
+            tokens: 100,
+            ..Budget::default()
+        },
+        ..config
+    };
+    assert_eq!(
+        admit_evaluation(
+            &EvalRequest {
+                eval_id,
+                outcome_key: Some(OUTCOME_K),
+                priority: Priority::P3Improvement,
+                request_budget: one_eval_budget(),
+                is_exploration: false,
+                permitted: true,
+                control_state: ControlState::Running,
+                now: Some(s(1, 50)),
+            },
+            Some(&bad_reserve_cfg),
+            &base_snap,
+        ),
+        Err(Error::Budget)
+    );
+}
