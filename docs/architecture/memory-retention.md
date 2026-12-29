@@ -82,13 +82,13 @@
 | --- | --- | --- | --- | --- | --- |
 | `Verified` 뒤 기억 쓰기 실패 | 원장 | 허용 시에만 재측정 결과로 기록 보완. 이미 삭제 표지된 계보면 보완 금지 | `Verified` 유지, 중복 이동 0, 목표는 실측 재평가 | 보완 실패만으로 이동 재시도 금지 | `S13`, `M15` |
 | 기억만 성공, 원장은 `Started` | 원장 | 해당 기억 격리(성공 근거 사용 금지) | `Checking → Review`, 재호출 금지 | 사람 대조 인계 | `M15` |
-| 삭제 지시 뒤 삭제 전 정상 사본 복원 | 독립 `BlockSnapshot` | 별도 격리 사본에 최신 `Tombstone`/`Revocation`을 먼저 적용. 새 `MemoryId`로 재수집·재생해도 `lineage_key`로 차단 | 원장은 독립 `confirmed_seq`까지 별도 검증 후 전환 직전 `block_seq` 재검사 | 미폐기 백업 잔존 시 `residual_pending` 미결 | `M11`, `M12`, `X06` |
+| 삭제 지시 뒤 삭제 전 정상 사본 복원 | 독립 `BlockSnapshot` | 별도 격리 사본에 최신 `Tombstone`/`Revocation`을 먼저 적용. 새 `MemoryId`로 재수집·재생해도 `lineage_key`로 차단 | 원장은 `(confirmed_seq, confirmed_digest)`와 `block_seq`를 동일 확정 CAS 비교 조건에 결합해 검증(`N`→`N+1` 변경 시 옛 쓰기·성공 응답 차단) | 미폐기 백업 잔존 시 `residual_pending` 미결 | `M11`, `M12`, `X06` |
 | `BlockSeq` 공백·단절·최신값 미확인 | Fail-Closed | 범위 알면 해당 범위 격리, **범위도 모르면 전체 차단**. 과거 사본으로 최신성 인정 금지 | 읽기 전용 복구 또는 집행 차단 | 사람 복구 인계 | `M12`, `X06` |
 | 통합 게시·`Prepared → Started`·호출·후속 제거와 삭제 경합 | 직렬화 순서([기억 아키텍처](memory-architecture.md#정정삭제와-새-효과의-순서)) | `BlockFirst`: 낡은 게시/읽기 폐기. `UseFirst`: 게시본 차단·문맥 무효화 | `BlockFirst`: `Prepared → Cancelled`. `UseFirst`: 진행분 안전 정지·격리 후 `Checking → Review` | `Review` 시 인계, 후속 효과 0 | `M14`, `X05` |
 | 삭제 범위가 미결 복구 증거와 겹침 | 원장 미결 보존 | 즉시 검색·문맥·파생 차단 | 키·예약·시각 증거 보존, `ledger_quarantine_marker` 기록 | `ConflictHandoff`, `deletion_complete: false` | `M13`, `X05` |
 | 망각 항목 포함 색인 재생성 / 원장으로 요약 재작성 시도 | 독립 `BlockSnapshot` | `Tombstone`·`Revocation` 우선 필터링, 삭제 계보 복원 금지 | 종결 판정 불변 | 망각만으로 삭제 완료 금지 | `M11`, `S13` |
 | 미폐기 과거 백업·스냅샷 잔존 | 격리 목록 | 논리 차단 유지, 자동 복원 금지 | 원장 복원본도 동일 격리 대조 | `residual_pending`, 물리 파기 미선언 | `X06` |
-| P0 중지 중 삭제·복원 요청 | P0 우선([`INV-01`](../adr/0009-system-invariants.md#inv-01)) | 독립 차단·격리 표지 기록은 허용. 자율 통합·색인 재구축·전환 금지 | 읽기 전용 대조만 허용, 재개 승인 전 새 실행 0 | 명시적 재개 및 대조 완료 후 전환 | `S05`, `X22` |
+| P0 중지 중 삭제·복원 요청 | P0 우선([`INV-01`](../adr/0009-system-invariants.md#inv-01)) | 독립 차단·격리 표지 기록은 허용. 자율 통합·색인 재구축·전환 금지 | 읽기 전용 대조·복구 완료 후에도 중지 유지. 최종 해제 전 새 `stop` 확정 시 복구 기록 보존·중지 유지·현재 세대 별도 승인 및 명시적 `resume` 최종 검증 필수 | 복구 완료와 `resume` 분리 | `S05`, `X22` |
 
 ### 6.2 내용 없는 인계·잔존 기록 합성 예시
 

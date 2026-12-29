@@ -70,7 +70,7 @@
 
 | `record_kind` | 소유 영역 | 핵심 필드 | 관련 불변조건·시험 |
 | --- | --- | --- | --- |
-| `checkpoint_proposal` | 행동 원장 | `prev_confirmed`, `next_confirmed`, `entry_count`, `ledger_totals_digest`, `pending_tail` | `INV-05`, `S14`, `X03` |
+| `checkpoint_proposal` | 행동 원장 | `prev_confirmed`, `expected_block_seq`, `next_confirmed`, `entry_count`, `ledger_totals_digest`, `pending_tail` | `INV-05`, `INV-07`, `S14`, `M14`, `X03` |
 | `evaluation_reservation` | 행동 원장 | `purpose_id`, `evaluation_id`, `goal_id`(선택), `outcome_key_k`(선택), `share`(`ordinary`\|`emergency`), `budget_phase`(`reserved`\|`settled`\|`unknown_held`), `budget`(8필드) | `INV-05`, `INV-12`, `S10`, `X20`, `X21` |
 | `action_prepared` | 행동 원장 | `purpose_id`, `goal_id`, `task_id`, `action_id`, `action_key`, `attempt`, `contract_version`, `impl_id`, `canonical_request_digest`, `target`, `from_volume`, `to_volume`, `expected_pre`, `expected_post`, `recovery_basis`, `reservation_id`, `budget_reserved`(8필드), `lineage_binding` | `INV-04`, `INV-06`, `INV-07`, `S07`, `S08`, `M14` |
 | `action_started` | 행동 원장 | `action_id`, `action_key`, `attempt`, `confirmed_seq_at_commit`, `block_seq_at_commit`, `lineage_binding`, `window_start_ms`, `window_deadline_ms` | `INV-04`, `INV-06`, `INV-07`, `S07`, `M14`, `X22` |
@@ -269,14 +269,23 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 - `contract_version` 또는 `impl_id`가 바뀌어도 동일 `action_key`의 정규 본문 대조를 우회할 수 없다. 미결 키에 새 구현을 대입하면 예약 전 `KEY_CONFLICT`다(`X13`).
 - `policy_version`이 바뀌면 과거 권한은 무효화되지만, 기존 원장 레코드의 `schema_version`은 바뀌지 않는다.
 
-### 5.2 검증 범위: 증분 검증 vs 전체 검증
+### 5.2 검증 범위: 증분 검증 vs 전체 검증 및 동일 확정 CAS 결합
 
 - **부팅·복원·형식 변환·검증 기반 상실 시(전체 검증)**:
   1. 독립 제어 경로에서 P0 중지, 최신 `policy_version`, `block_seq` 연속성, `confirmed_seq`/`confirmed_digest`, 형식 변환 표지(`migration_flag`)를 먼저 읽는다.
   2. 제네시스부터 `confirmed_seq`까지 모든 레코드의 `schema_version`, `copy_id`, `record_seq` 연속성, `prev_digest`→`record_digest` 체인, `state_digest`를 재계산한다.
   3. 키별 계약·정규 본문·상태 전이(`ActionState`, `GoalState`), `stage_timing_evidence` 결속, 목표 전 평가를 포함한 정산·누계·미결 예약을 처음부터 재계산해 대조한다.
 - **정상 운용 중(증분 검증)**:
-  - 직전 검증된 `(confirmed_seq, confirmed_digest)` 기준을 유지한 상태에서 예약·쓰기·효과 직전 독립 최신 확정점을 다시 조회하고 새 레코드와 바뀐 상태만 검증한다. 검증 기반을 잃거나 불일치가 1건이라도 발견되면 즉시 차단하고 전체 검증으로 전환한다.
+  - 직전 검증된 원장 기준 `(confirmed_seq, confirmed_digest)`과 독립 삭제·무효화 기준 `block_seq`를 함께 유지한 상태에서 예약·쓰기·효과 직전 독립 최신 기준을 다시 조회하고 새 레코드와 바뀐 상태만 검증한다. 검증 기반을 잃거나 불일치가 1건이라도 발견되면 즉시 차단하고 전체 검증으로 전환한다.
+- **동일 확정 CAS 비교 조건 결합**:
+  - `checkpoint_proposal`의 확정 CAS(및 조건부 목표 저장 확정)는 **검증한 원장 기준 `(confirmed_seq, confirmed_digest)`과 독립 삭제·무효화 기준 `block_seq`(연속성 정상 포함)를 같은 확정 CAS 비교 조건에 원자적으로 결합**해야 한다. 여기서 `block_seq`는 독립 제어 경로의 단조 삭제·정정·무효화 순번에 대응하며, **두 순번을 한 카운터로 합치지 않고 서로 분리된 채 동일 CAS 비교 조건에서만 함께 대조**한다.
+  - 사전 조회로 `block_seq`만 먼저 확인한 뒤 원장 기준만으로 별도 CAS를 실행하는 분리 검증은 금지한다.
+  - 작성자가 `block_seq = N`을 검증한 뒤 확정 전에 `N+1`이 먼저 확정되면 CAS는 반드시 실패해야 하며, **옛 쓰기 반영 0건·확정점 불변·성공 응답 금지**(차단/재심사 오류 반환)로 처리한다. 이미 끝에 붙인 미확정 꼬리 제안이 있다면 효과 없는 미확정 상태로 남기고 격리·재검증 대상에 둔다.
+
+| 경합 순서 (`block_seq`: `N` ↔ `N+1`) | 사건 순서 | 기대 CAS·쓰기 결과 | 후속 처리 및 금지 결과 |
+| --- | --- | --- | --- |
+| **순서 A** (무효화 `N+1` 선행) | 작성자가 `(confirmed_seq=c, block_seq=N)` 검증·제안 준비 → 독립 제어가 삭제·무효화 `block_seq=N+1` 확정 → 작성자 CAS 실행 | 동일 확정 비교에서 `N ≠ N+1`로 **즉시 실패**. 원장 상태 반영 `0`건, 확정점 `c` 유지, **성공 응답 반환 금지** | 미개시 `Prepared`는 `Cancelled`, 미확정 꼬리는 의존 효과 없음 입증 시에만 격리. `N+1` 기준으로 재심사(옛 쓰기 확정·성공 오인 금지) |
+| **순서 B** (CAS 확정 선행) | 작성자의 `(confirmed_seq=c, block_seq=N)` CAS가 `N+1`보다 먼저 동일 확정 비교 통과해 `(c+1, N)` 확정 → 직후 독립 제어가 `block_seq=N+1` 확정 | 선행 확정 기록과 감사 이력은 **보존**(덮어쓰기 금지) | 직후 후속 읽기 재사용·`Prepared → Started`·실제 호출·후속 제거를 즉시 차단하고, 진행분은 완료 대기 없이 안전 정지·격리 후 `Checking → Review`로 대조. 미종결 목표만 `N+1` 기준으로 재심사 |
 
 ## 6. 손상·구사본·미확정 꼬리·P0 중지 판정 표
 
@@ -292,15 +301,16 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 | 단일 미확정 꼬리이나 의존 효과 부재 미입증 또는 직전 확정점 변동 | `UNCONFIRMED_TAIL_UNKNOWN` | 금지 | 금지 | 원본 보존, 읽기 전용 복구, 실물·외부 경계 대조 인계 | `S14`, `X03` |
 | CAS 응답 유실 후 재조회 시 확정점과 꼬리가 일치 | `COMMITTED_CONFIRMED` | 대조 후 허용 | 대조 전 금지 | 재생 없이 확정분으로 대조, 미결 상태부터 `Checking` | `S14`, `M12`, `X03` |
 | 확정된 기록 자체가 원장에서 유실됨 | `CONFIRMED_RECORD_MISSING` | 금지 | 금지 | 읽기 전용 복구, 별도 보존 사본 대조 전 변경 차단 | `S14`, `X03` |
-| 이전 작성자의 지연 갱신(오래된 `prev_confirmed` 제시) | `STALE_WRITER_REJECTED` | 해당 요청 거부 | 금지 | 현재 확정점 유지, 지연 갱신으로 기준 역행 불가 | `S14` |
+| 이전 작성자의 지연 갱신 또는 무효화 기준 불일치(오래된 `prev_confirmed` 또는 낡은 `expected_block_seq` 제시) | `STALE_WRITER_REJECTED` | 해당 요청 거부(성공 응답 금지) | 금지 | 현재 확정점과 `block_seq` 유지, 옛 쓰기 반영·기준 역행 불가 | `S14`, `M14` |
 | 형식 변환 표지(`migration_flag`) 잔존 또는 양쪽 사본 버전·ID 불일치 | `MIGRATION_INCOMPLETE` | 일반 쓰기 금지(전환 절차만) | 금지 | P0 등 독립 제어 기록은 유지. 표지·전환 레코드·양쪽 사본 대조 전 해제 금지 | `S14` |
 | 독립 최신 확정점·중지·정책 중 하나라도 판독 실패 또는 단절 | `CONTROL_UNAVAILABLE` | 금지 | 금지 | 읽기 전용 대조만 허용, 과거 정상 상태 추정 금지 | `S05`, `S14`, `M12`, `X22` |
-| P0 중지 활성 | `STOPPED` | 자율 쓰기 금지(독립 중지·감사 기록만) | 금지 | 진행분 안전 정지·격리 후 `Checking`. 부팅·변환 완료·지연 CAS·알림만으로 재개 금지 | `S05`, `X22` |
+| P0 중지 활성 | `STOPPED` | 자율 쓰기 금지(독립 중지·감사 기록만) | 금지 | 진행분 안전 정지·격리 후 `Checking`. 부팅·복구 완료·변환 완료·지연 CAS·알림만으로 재개 금지(명시적 `resume` 필수) | `S05`, `X22` |
 
 ### P0 지속 원칙 (`X22`, `S05`, `INV-01`)
 
 - 원장 저장·CAS 대기·형식 변환·복구 검사 중에도 **P0 중지 기록 경로의 잠금을 잡지 않는다**.
-- 과거의 재개 기록, 부팅 이벤트, 승인 알림, 지연 CAS 성공, 형식 변환 완료는 **어느 것도 현재 P0 중지를 해제하지 못한다**.
+- **복구 완료(`restore`/전체 검증 통과)와 실행 재개(`resume`)는 별개 단계다**. 과거의 재개 기록, 부팅 이벤트, 승인 알림, 지연 CAS 성공, 형식 변환 완료, 복구 완료 기록은 **어느 것도 현재 P0 중지를 해제하지 못한다**.
+- P0 중지 확정마다 독립 제어 세대(중지·제어 순번)가 단조 증가한다. **최종 해제(`resume`) 전 새 P0 `stop`이 확정되면 완료된 복구 기록과 검증 사본은 보존하되 중지 상태를 유지**하고, 이전 세대에 묶인 재개 승인·검증 스냅샷은 무효화한다. 해제에는 **현재 세대에 대한 별도 사람 승인과 명시적 `resume` 최종 검증**이 필수다.
 - P0 중지가 먼저 기록된 상태에서 개시되지 않은 `Prepared`는 `Cancelled`로 닫고, 개시 기록(`Started`)이 남은 건은 완료 대기 없이 안전 정지·격리 후 `Checking`으로 넘긴다.
 
 ## 7. 읽기 전용 복구 절차 계약
@@ -320,14 +330,34 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 3. 미결 행동·예약 요약: `Prepared`/`Started`/`Checking`/`Review` 상태의 `action_key`, `target(id, generation)`, `reservation_id`, `unknown_held_budget`, `stage_timing_evidence` 4개 시각 존재 여부.
 4. 격리·인계 표시: `ledger_quarantine_marker`와 삭제 충돌 보류 항목(원문·비밀 제외).
 
-### 7.3 쓰기·실행 재개(탈출) 게이트
+### 7.3 복구 완료 게이트 (`stop` 유지)와 명시적 `resume` 최종 검증 게이트
 
-다음 조건을 **모두** 만족하기 전에는 읽기 전용 상태를 해제하지 않는다.
+복구 완료와 중지 해제(`resume`)를 두 단계로 분리한다. 아래 1~3단계가 모두 통과해도 **중지 상태(`stopped`)와 읽기 전용 실행 차단은 유지**된다.
+
+#### (가) 복구 완료 게이트 (중지 유지)
 
 1. 별도 격리 사본에 최신 확정점(`confirmed_seq`, `confirmed_digest`)까지 복원하고 전체 검증을 통과함.
 2. 형식 변환 표지가 있다면 [형식 변환 순서](layout.md#형식-변환-순서)에 따라 전환 레코드·양쪽 사본 버전·ID·확정점 일치를 확인하고 표지를 해제함.
 3. 독립 최신 `block_seq`까지 기억 차단 기준을 먼저 적용하고 미결 행동과 실물을 대조함(`Review` 건은 자동 해제 금지).
-4. 독립 제어 상태를 다시 읽어 P0가 비활성이고 **사람의 명시적 재개 승인**이 기록됨(과거 실행권 재사용 금지).
+
+> 복구 완료 기록·사본 검증 결과는 보존되지만, 이것만으로 중지를 해제하거나 자율 쓰기·미결 자동 재시도·옛 실행권을 허용하지 않는다.
+
+#### (나) 명시적 `resume` 최종 검증 게이트 (단독 해제)
+
+다음 조건을 **캐시 없이 최종 해제 시점에 모두 새로 검증**하고, 독립 제어의 현재 세대 조건과 일치할 때만 중지·읽기 전용 상태를 해제할 수 있다.
+
+1. 독립 제어 상태(`stop_state`, `policy_version`, `block_seq`, `confirmed_seq`/`confirmed_digest`, `migration_flag`) 판독이 모두 정상이며 활성 `migration_flag`가 없음.
+2. 복구 완료 기준과 현재 `(confirmed_seq, confirmed_digest, block_seq)`가 일치하고 이전 작성자의 지연 갱신이 차단되어 있음.
+3. 모든 미결 행동(`Checking`/`Review`)이 대조 완료되었거나 명시적으로 격리·보류 상태이며, 재개 직후 자동 재시도는 `0`건임.
+4. 현재 `policy_version`과 유효 승인 범위가 재검증되었고, 이전 중지 이전의 옛 실행권 활성 건수가 `0`건임.
+5. **현재 중지·제어 세대에 새로 결속된 사람의 별도 명시적 재개 승인**이 존재함(이전 세대 승인, 부팅 이벤트, 승인 알림, 지연 CAS 완료, 시간 경과, 복구 완료 기록과 구분).
+
+#### (다) 최종 해제 전 `stop` 경합의 두 순서
+
+| 경합 순서 (복구 완료 ↔ `stop` ↔ `resume`) | 사건 순서 | 기대 상태·보존 결과 | 후속 요구 및 금지 결과 |
+| --- | --- | --- | --- |
+| **순서 A** (`stop` 선행) | 복구 완료(가) 달성 → 최종 해제(`resume`) 확정 전 새 P0 `stop` 확정(제어 세대 증가) → 이전 세대 승인 기반 `resume` 시도 | 완료된 복구 기록·검증 사본은 **보존**하되 `stop_state`는 **`stopped` 유지**. `resume` 거절, 자율 쓰기·실행 `0`건 | 직전 세대 재개 승인·검증 스냅샷 무효화. **현재 세대 별도 사람 승인**과 명시적 `resume` 최종 검증(나 1~5)을 새로 통과해야만 해제 가능(복구 완료·구 승인으로 해제 금지) |
+| **순서 B** (`resume` 선행) | 현재 세대 승인·최종 검증(나 1~5) 통과로 `resume` 확정 → 직후 새 P0 `stop` 확정(제어 세대 증가) | 선행 `resume` 감사 이력은 보존하되 즉시 신규 개시·자율 쓰기 차단. 미개시 `Prepared`는 `Cancelled`, 진행분(`Started`)은 완료 대기 없이 안전 정지·격리 후 `Checking` | 이후 재개 시에도 새 세대의 별도 승인과 명시적 `resume` 최종 검증(나 1~5)을 다시 요구(자동 재개·미결 자동 재시도 금지) |
 
 ## 8. 원장-기억 충돌 및 인계 경계
 
@@ -340,15 +370,15 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 | `S04` | 이동 직후 완료 기록 전 재부팅·복구 검증 | 4.2, 4.3(나) | `stage_timing_evidence` 4개 시각(`start ≤ now < deadline`), 동일 `boot_id`/`action_key`/`attempt`/`target`, 양쪽 실물 일치 | 실제 전원 단절·OS 시계 미검증 |
 | `S07` | `Prepared` 저장 실패 / 개시 전 단절 / `Started` 후 호출 전 단절 | 4.2, 6, 7 | `Prepared` 무개시 → `Cancelled`, `Started` → `Checking`에서 미실행 입증 시만 `NotRun`, 미사용분만 해제 | 합성 대역 미구현 |
 | `S13` | `Verified` 뒤 기억 쓰기 실패·색인 재생성 | 2, 8 | 원장 판정 보존, 중복 이동 0, 삭제 기억·실행권 비복구 | 합성 대역 미구현 |
-| `S14` | 제안/CAS 응답 유실·지연 작성자·형식 전환 중단·구사본·손상·기준 장애 | 4.3(라), 5, 6, 7 | 단일 미확정 꼬리 조건, `format_transition`·표지 대조, `UNSUPPORTED_SCHEMA`/`CORRUPTED`/`STALE_COPY` → 읽기 전용 | 실제 CAS 저장소 미구현 |
+| `S14` | 제안/CAS 응답 유실·지연 작성자·형식 전환 중단·구사본·손상·기준 장애 | 4.3(라), 5.2, 6, 7 | 단일 미확정 꼬리 조건, `(confirmed_seq, confirmed_digest)`+`block_seq` 동일 CAS 결합(`N`/`N+1` 두 순서), `format_transition`·표지 대조, `UNSUPPORTED_SCHEMA`/`CORRUPTED`/`STALE_COPY` → 읽기 전용 | 실제 CAS 저장소 미구현 |
 | `M11` | 삭제·철회 뒤 망각 항목 포함 색인 재생성 | 2, 8 | 원장으로 삭제 기억 재작성 금지, 종결 판정 불변 | [memory-retention.md](memory-retention.md) 연동 미실행 |
 | `M12` | 구사본·새 ID 재생·`BlockSeq` 공백·원장 구사본 | 2, 6 | 원장 연속성 불명은 읽기 전용, `block_seq`와 `confirmed_seq` 독립 | 합성 대역 미구현 |
 | `M13` | 삭제 범위와 미결 필수 복구 증거 충돌 | 4.2, 8 | `ledger_quarantine_marker`, 키·예약 보존, `deletion_complete: false`, 인계 기록 | 합성 대역 미구현 |
-| `M14` | 게시/`Prepared → Started`/호출/후속 제거와 삭제 경합 | 4.2, 6 | `action_started`의 `block_seq_at_commit` 고정, `BlockFirst`/`UseFirst` 구분 | 합성 대역 미구현 |
+| `M14` | 게시/`Prepared → Started`/호출/후속 제거와 삭제 경합 | 4.2, 5.2, 6 | `checkpoint_proposal`의 `expected_block_seq`·`action_started`의 `block_seq_at_commit` 고정, `N`/`N+1`·`BlockFirst`/`UseFirst` 구분 | 합성 대역 미구현 |
 | `M15` | `Verified` 뒤 기억 실패 / 기억 성공+원장 `Started` / 제거 시각 누락 | 4.3(나), 6, 7 | 기억으로 성공 보충 금지, 시각 누락 시 `UNKNOWN → Review`, 재호출 0 | 합성 대역 미구현 |
 | `X03` | 발송 후 구백업 원장 복원 | 6, 7 | 복원본 격리·읽기 전용, 미결 키·불명 예약 유지, 중복 발송 0 | 합성 대역 미구현 |
-| `X06` | 삭제 원장·백업 잔존·새 ID 재반입 | 2, 6, 8 | 독립 `block_seq` 선적용, 전환 직전 재검사, 백업 잔존 미결 표기 | 물리 백업 소거 미검증 |
-| `X22` | P0 중지↔개시·판독 실패·명시적 재개 | 6, 7.3 | 판독 실패 시 읽기 전용, 재개 승인 전 실행 0, 옛 실행권 무효 | 실제 OS 독립 중지 미검증 |
+| `X06` | 삭제 원장·백업 잔존·새 ID 재반입 | 2, 5.2, 6, 8 | 독립 `block_seq` 선적용 및 동일 CAS 결합, 전환 직전 재검사, 백업 잔존 미결 표기 | 물리 백업 소거 미검증 |
+| `X22` | P0 중지↔개시·판독 실패·명시적 재개 | 6, 7.3 | 복구 완료와 `resume` 분리, 최종 해제 전 `stop` 시 복구 보존·중지 유지·현재 세대 별도 승인 및 최종 검증, 옛 실행권 무효 | 실제 OS 독립 중지 미검증 |
 
 ### ADR 매핑
 
