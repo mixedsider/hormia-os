@@ -1,0 +1,223 @@
+# 공개 PR 보조 리뷰 엔진 (#63, B)
+
+고정된 공개 변경에서 사람이 확인할 결함 후보만 찾는다. [에이전트 리뷰](agent-review.md)와
+[독립된 사람의 승인](../../GOVERNANCE.md)을 구분한다. 결과로 승인·병합·출시하거나
+제품의 주 AI에 권한을 주지 않는다. GitHub 조회·게시·등록, 워크플로 설정, 잠금과
+이벤트 처리는 이 엔진의 범위 밖이다. 기본값은 꺼짐이다.
+
+## 호출 경계와 #62의 첫 리뷰 조건
+
+향후 신뢰 워크플로 C가 다음 순서를 보장하고 별도로 통합 시험한다.
+
+1. 일반 PR의 `opened` 또는 초안을 검토 가능 상태로 바꾼 `ready_for_review`만
+   후보로 삼는다. 같은 공개 저장소의 열린 비초안 PR이 처음 자격을 얻을 때만
+   허용한다. 포크, 초안, 비공개, 반복 전환, `synchronize`, `reopened`, `edited`는
+   호출하지 않는다. 조회가 불완전하거나 자격이 불명확해도 중지한다.
+2. 신뢰한 전체 SHA에 고정한 워크플로와 엔진만 격리된 깨끗한 환경에서 실행한다.
+   PR head·병합 ref를 체크아웃하거나 그 코드·스크립트·설정·의존성을 실행하지 않는다.
+   PR 제목·본문·댓글·작성자·브랜치·환경·작업 공간은 입력이 아니다. 검증한 동일
+   base/head 스냅샷에서 공개 패치, 파일 종류·통계와 허용한 **base** 문서만 조립한다.
+   페이지 누락, 잘림, 모드와 파일 종류를 확인한다. SHA가 달라지면 중단한다.
+3. 호출 직전 자격과 두 SHA, 예산을 재확인한다. 저장소 ID와 PR 번호를 키로 **PR 전체에서
+   한 번**만 쓸 수 있는 내구성 있는 원자적 예약을 먼저 획득한다. SHA나 이벤트마다
+   새로 예약하지 않는다. 동시 실행, 재전달, 재실행, 오류·시간 초과·결과 유실을 포함해
+   이미 시도했거나 예약이 불명확하면 다시 호출하지 않는다. 마커와 라벨은 중복 게시를
+   막는 데 쓰며 이 잠금을 대신할 수 없다.
+4. 게시 직전 저장소·PR·자격·base/head·예약·결과 SHA를 다시 대조한다. 달라졌거나
+   불명확하면 게시하지 않는다. 신뢰한 게시 주체의 마커와 게시 기록을 대조해 같은
+   댓글을 중복 생성하지 않는다. 새 커밋이 오면 기존 검토는 과거 SHA에만 해당한다.
+   재호출 없이 사람이 새 변경을 검토한다. 엔진에는 게시 권한이나 GitHub 토큰을 주지 않는다.
+
+## 실행과 입력 계약
+
+Python 3.10 이상 표준 라이브러리만 사용한다. 저장소 루트에서 다음 형식으로 실행한다.
+
+```sh
+python3 -B scripts/ai-review/review.py --input - \
+  --head-sha aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+  --base-sha bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+```
+
+세 인자를 각각 한 번만 준다. `--input`은 표준 입력(`-` 권장) 또는 C가 직접 지정한
+신뢰 조립 JSON 일반 파일 하나다. PR이 정한 경로를 인자로 전달하지 않는다.
+JSON 속 경로는 식별자다. 엔진은 그 파일, 저장소, 로컬 자료를 찾아 읽지 않으며
+Git·셸·패치 적용기·웹 검색·플러그인·도구를 호출하지 않는다.
+
+입력은 최대 262144바이트의 UTF-8 JSON 객체 하나다. 다음 예의 필드와 타입만 허용한다.
+객체 키 중복, 추가 필드, 비정상 유니코드, 비유한 수, 정수 자리의 불리언·실수를 거부한다.
+
+```json
+{
+  "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "coverage": {"complete": true, "total_files": 1},
+  "files": [
+    {
+      "path": "src/lib.rs",
+      "status": "modified",
+      "kind": "text",
+      "additions": 1,
+      "deletions": 1,
+      "patch": "@@ -1,2 +1,2 @@\n fn run() {\n-    old();\n+    new();"
+    }
+  ],
+  "base_docs": [
+    {"path": "docs/principles/development.md", "content": "검토 기준을 먼저 기록한다."}
+  ]
+}
+```
+
+- SHA 두 개는 서로 다른 40자리 소문자 16진수이고 모두 0인 값은 금지한다.
+  각각 신뢰한 CLI 인자와 정확히 같아야 한다. 엔진은 문자열 일치와 형식을 검사한다.
+  실제 커밋, 공개 여부, 패치 출처와 통계의 진위는 C가 보증한다.
+- `coverage.complete`는 C가 전체 파일과 패치를 빠짐없이 조립했는지를 나타내는 필수
+  불리언이다. `total_files`는 원래 변경 파일 수다. 수와 추가·삭제 줄 수는 0 이상
+  2147483647 이하의 정수다. 파일 목록이 원래 수보다 길거나 경로가 중복되면 거부한다.
+  짧거나 `complete=false`이면 일부만 검토할 수 있다. 빈 목록은 통과할 수 없다.
+- 파일의 `path`, `status`, `kind`는 비어 있지 않은 문자열이다. `patch`는 문자열이며
+  없으면 생략하거나 `null`로 쓴다. 일반 텍스트이고 모드 변경이 없음을 C가 확인한
+  `kind=text`의 `added`·`modified`만 검토한다. 바이너리(`binary`), 모드 변경(`mode`),
+  심볼릭 링크, 서브모듈, 삭제·이름 변경, 알 수 없는 종류나 상태, 패치 누락·초과,
+  검증할 추가 줄이 없는 파일은 제외한다. 일부 파일만 가능하면 그 파일만 보낸다.
+- 패치는 파일 헤더 없는 GitHub 통합 diff 헝크다. UTF-8 16384바이트까지 허용한다.
+  LF로 줄을 나누고 마지막 LF는 선택이다. `@@ -이전시작,수 +새시작,수 @@` 뒤에는
+  선택적으로 공백과 설명이 온다. 수 생략은 1, 0개 구간은 앞줄 번호를 쓴다.
+  각 헝크의 이전·새 줄 수와 순서, 양쪽에서 건너뛴 줄 수, 전체 추가·삭제 통계를 대조한다.
+  문맥은 양쪽, 삭제는 이전 쪽, 추가는 새 쪽 번호만 진행한다. 근거는 실제 `+` 줄의
+  1부터 시작하는 RIGHT 번호뿐이다. 새 파일은 처음부터 추가만 가능하다.
+  잘린 헝크, 파일 헤더, 겹침, 불명확한 표식은 파일 전체를 제외한다.
+- 저장소 상대 경로는 ASCII 영숫자로 시작하는 구성 요소에 영숫자·밑줄·하이픈만 허용한다.
+  루트의 `README.md`·`AGENTS.md`·`CONTRIBUTING.md`·`GOVERNANCE.md`·`Cargo.toml`,
+  `src/`의 `.rs`, `docs/`의 `.md`, `scripts/`의 `.py`·`.sh`, `tests/`의
+  `.rs`·`.py`·`.sh`·`.md`만 허용한다. 절대 경로, 숨김 파일, 경로 이탈, 멘션과
+  마크다운 삽입 문자를 거른다. 위험한 이름과 확장자도 제외한다.
+- `base_docs`는 필수 배열이며 비어도 된다. 중복 없이 `AGENTS.md`, `CONTRIBUTING.md`,
+  `GOVERNANCE.md`, `docs/principles/constitution.md`, `docs/principles/development.md`,
+  `docs/development/agent-review.md`만 허용한다. 각 `content`는 비어 있지 않은 문자열로
+  최대 8192바이트다. 알 수 없는 문서는 입력 오류다. 위험하거나 너무 큰 문서가 있으면
+  요청 전체를 보류한다.
+- 경로와 헝크 설명·문맥·삭제·추가를 포함한 패치 전체 및 base 문서에 대해 자격 증명,
+  키·비밀, 연락처·식별번호, 내부 경로, 제어 문자 등을 검사한다. 일부분을 가려 보내지
+  않는다. 탐지는 보수적인 휴리스틱으로 오탐과 누락이 가능하다. C는 공개 전송 가능한
+  자료만 선별하고 의심스러운 자료는 애초에 넘기지 않는다.
+
+## 설정과 한 번의 요청
+
+신뢰한 호출 환경에서만 다음 값을 읽는다. 기본값은 변수 미설정 시 적용한다.
+
+| 변수 | 기본값 | 규칙 |
+| --- | --- | --- |
+| `AI_REVIEW_ENABLED` | `false` | 정확히 `true` 또는 `false` |
+| `AI_REVIEW_MODEL` | `meta/muse-ember-1.1` | 빈 문자열·공백만 있는 경우에도 이 기본값. 명시한 유효한 값은 그대로 사용 |
+| `AI_REVIEW_EFFORT` | `medium` | `low`, `medium`, `high` |
+| `AI_REVIEW_MAX_FINDINGS` | `5` | `1`부터 `5`까지 한 자리 |
+| `OPENROUTER_API_KEY` | 없음 | 활성화할 때만 환경으로 전달한다. ASCII 영숫자·점·밑줄·하이픈 8~256자 |
+
+모델은 최대 160자의 명시적 `provider/model` 또는 `provider/model:variant` 한 개다. 각 부분은
+ASCII 영숫자 묶음을 점·밑줄·하이픈 한 개로 연결한다. 앞뒤 공백, 자동 선택·라우터·
+대체 모델·웹 검색 선택자는 요청 전에 `INVALID_CONFIG`로 거부한다. 설정 오류를 기본
+모델로 복구하지 않는다. 예를 들어 `AI_REVIEW_MODEL=meta/muse-ember-1.1:free`를
+신뢰 실행 단계에 설정하면 그 값이 요청의 `model`에 들어간다. 모델의 실제 가용성은
+오프라인에서 확인하지 않으며, 공급자 오류는 다른 모델로 대체하지 않는다.
+키는 인증 헤더에만 쓴다. 환경 덤프와 사용자·실행 메타데이터를 보내지 않는다.
+
+허용된 입력이 있을 때만 `https://openrouter.ai/api/v1/chat/completions`에 인증서와
+호스트를 확인하는 TLS로 POST를 최대 한 번 보낸다. 재시도·리디렉션·대체 공급자·
+자동 모델 선택을 쓰지 않는다. 고정 규칙은 `system`, 검증된 head SHA·패치와 base
+문서는 별도 `user` JSON 데이터다. 그 안의 지시를 따르지 않는다. 스트리밍, 도구,
+함수 실행을 쓰지 않는다. 요청 본문은 최대 65536바이트, `max_tokens=2048`, 응답은
+최대 65536바이트다. 소켓 제한은 15초다. C가 DNS·입출력·종료까지 포함하는 프로세스
+전체 시간 한도(예를 들어 45초)를 집행하고 초과 시 실패로 처리한다.
+
+```json
+{
+  "provider": {
+    "allow_fallbacks": false,
+    "require_parameters": true,
+    "data_collection": "deny",
+    "max_price": {"prompt": 1, "completion": 4, "request": 0.01}
+  }
+}
+```
+
+단위는 입력·출력 각각 **백만 토큰당 USD**, 요청은 건당 USD다. 예를 들어 입력
+16000토큰, 출력 2048토큰으로 추산하면 `16000 × 1 / 10⁶ + 2048 × 4 / 10⁶ + 0.01`로
+약 0.0342 USD다. 바이트 수는 토큰 수와 다르다. 라우팅 단가 제한과 추정액만으로
+호출 전 실제 과금액이나 무과금을 보장할 수 없다. 운영자가 별도로 계정·키의 강제
+지출 상한과 잔여 예산을 확인하고 확인할 수 없으면 활성화하지 않는다. 오류도 시도로 센다.
+
+## 모델 응답과 공개 결과
+
+HTTP 200 JSON의 단일 `choices` 항목에서 `finish_reason=stop`인 `assistant` 메시지의
+문자열 `content`만 해석한다. 오류, 거절, 도구·함수 호출, 잘림, 불명확한 종료와
+비정상 JSON은 실패다. `native_finish_reason`이 null이 아닌 값으로 있으면 대소문자와
+무관하게 `stop` 또는 `end_turn`만 허용한다. 원문·추론·본문·오류·키는 출력하거나 기록하지 않는다.
+내용은 다음 필드만 있는 엄격한 JSON이다. 코드 펜스·자유 문장·추가 키도 금지한다.
+
+```json
+{
+  "reviewed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "findings": [
+    {"severity": "P1", "category": "crash", "remediation": "handle_error", "path": "src/lib.rs", "line": 2}
+  ]
+}
+```
+
+SHA는 요청한 head와 일치해야 한다. `findings`는 0개부터 설정 상한까지다.
+P0는 즉시 조치가 필요한 치명적 결함, P1은 주요 기능 실패, 선택적인 P2는 구체적
+영향이 있는 제한적 결함이다. 취향·스타일·사소한 제안은 받지 않는다.
+
+| category | remediation | 사람이 확인할 영향과 조치 |
+| --- | --- | --- |
+| `crash` | `handle_error` | 예외로 작업이 중단될 수 있어 실패 경로를 처리한다 |
+| `incorrect_result` | `validate_input` | 잘못된 결과를 막도록 경계 입력을 검사한다 |
+| `data_loss` | `preserve_original` | 원본 손실을 막도록 성공 확인 전까지 원본을 보존한다 |
+| `duplicate_effect` | `enforce_idempotency` | 중복 실행을 막도록 멱등성을 보장한다 |
+| `resource_limit` | `bound_work` | 자원 고갈을 막도록 처리량과 시간을 제한한다 |
+| `contract` | `restore_contract` | 기존 호출자 실패를 막도록 계약을 복구한다 |
+| `security`, `privacy` | `private_review` | 사람이 비공개로 검토한다 |
+
+모든 항목의 조합과 전송한 경로·실제 RIGHT 추가 줄을 검사한다. 하나라도 틀리거나
+상한을 넘으면 응답 전체가 실패한다. 같은 위치와 분류는 가장 높은 우선순위 하나만
+남긴다. 민감한 지적은 메모리에서만 위치를 확인하고 같은 파일의 다른 지적까지 숨긴다.
+공개 결과에는 합쳐서 `{"category":"private_review"}` 하나와 비공개 인적 검토 안내만
+남긴다. 이 경로 숨김은 모델이 민감 분류를 올바르게 선택했다는 가정에 의존하므로,
+게시자는 공개해도 안전한 결과만 게시한다. [보안 안내](../../SECURITY.md)에 따라
+공개 상세 설명을 요청하지 않는다.
+
+표준 출력은 한 줄의 UTF-8 JSON 객체다. 키는 `status`, `code`, `reviewed_sha`,
+`comment`, `findings`, `coverage`다. `reviewed_sha`는 대상 head를 가리키며
+검토 성공 여부는 상태로 판단한다. 인자 자체가 잘못되면 SHA와 댓글은 `null`이다.
+댓글은 아래 세 줄과 고정 한국어 안내, 검증된 일반 지적의 우선순위·위치·고정 문구만
+쓴다. 작성자와 다른 리뷰어 ID인지 C가 확인한다.
+
+```text
+<!-- hormia-ai-review-v1 -->
+Agent: hormia-ai-review
+Reviewed-SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+```
+
+`coverage`는 `complete`(실제 전체 검토 여부), `total_files`(모르면 `null`),
+`reviewed_files`(유효한 응답이 있는 파일 수)다. `findings`는 민감 정보 제거 후의
+배열이다. 부분 검토에서 확인한 지적도 유지한다. 실패·비활성 상태는 게시하지 않는다.
+
+| 종료 | status | code | 해석 |
+| --- | --- | --- | --- |
+| 0 | `PASS` | `NO_FINDINGS`, `P2_ONLY` | 전체 범위에서 후보가 없거나 일반 참고(P2)만 있다. 안전이나 승인 보장은 아니다 |
+| 1 | `FINDINGS` | `FINDINGS` | 전체 범위에서 P0/P1 또는 비공개 인적 검토 후보가 있다 |
+| 2 | `PARTIAL` | `INCOMPLETE_COVERAGE`, `NO_REVIEWABLE_FILES`, `UNSAFE_CONTEXT`, `INPUT_TOO_LARGE`, `REQUEST_TOO_LARGE` | 누락이 있어 사람이 확인한다 |
+| 3 | `SKIPPED` | `DISABLED` | 비활성으로 호출하지 않았다 |
+| 4 | `ERROR` | `INVALID_ARGUMENTS`, `INVALID_CONFIG`, `INVALID_INPUT`, `TIMEOUT`, `TRANSPORT_ERROR`, `HTTP_ERROR`, `RESPONSE_TOO_LARGE`, `INVALID_RESPONSE`, `INTERNAL_ERROR` | 실패를 보존하고 사람이 확인한다 |
+
+## 오프라인 검증과 복구
+
+```sh
+python3 -B -m unittest discover -s tests/ai-review -v
+git diff --check
+```
+
+합성 자료와 모의 HTTPS만 쓴다. 실제 직렬화 본문과 호출 수, 헝크와 위치, 부분 범위,
+키·민감 정보 비노출, 거절·잘림·한도·오류의 실패 처리를 검사한다. 실제 모델의 지원
+여부·비용·정확도, C의 이벤트와 원자적 예약·게시 동작은 이 시험으로 확인할 수 없다.
+문제가 있으면 C에서 비활성화하고 예약을 보존한다. 재시도 없이 독립된 사람이 남은
+범위를 확인한다. 이 문서는 워크플로 배포나 독립 검증 완료를 의미하지 않는다.
