@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "보안 취약점 보고 (비공개)"
+    url: "https://github.com/mixedsider/hormia-os/blob/main/SECURITY.md"
+    about: "보안 취약점은 공개 이슈로 등록하지 않는다. SECURITY.md의 비공개 보고 안내를 먼저 확인한다."
+  - name: "협업 절차 및 이슈 관리 가이드"
+    url: "https://github.com/mixedsider/hormia-os/blob/main/docs/development/multi-agent-workflow.md"
+    about: "이슈 중복 검색, 라벨, Write-Scope, 브랜치·worktree 및 리뷰 절차를 확인한다."
+  - name: "기여 안내 (CONTRIBUTING)"
+    url: "https://github.com/mixedsider/hormia-os/blob/main/CONTRIBUTING.md"
+    about: "기여 원칙, 커밋 규칙과 PR 제출 전 확인 사항을 확인한다."
