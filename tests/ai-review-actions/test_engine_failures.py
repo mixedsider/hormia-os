@@ -11,6 +11,10 @@ from support import CANARY, KEY, Pipeline, publisher
 MESSAGE = "AI review stopped. Manual review required."
 
 
+def diagnostic(label):
+    return f"{MESSAGE}\n::error::{label}\n"
+
+
 class EngineFailure(Pipeline):
     def failure(self, receipt, label, *, child_exit=4):
         self.assertEqual(self.through("prepare"), 0)
@@ -28,11 +32,12 @@ class EngineFailure(Pipeline):
         outcome = self.stage("engine"), self.logs[-1]
         self.assertEqual(self.stage("engine"), 1)
         self.assertEqual(self.stage("publish"), 1)
+        self.assertEqual(self.logs[-1], MESSAGE + "\n")
         self.assertEqual([route for route, _ in self.gh.posts], ["git/tags", "git/refs"])
         self.assertEqual(self.gh.comments, [])
         self.assertEqual(result_path.read_bytes(), b"")
         self.assertEqual(len(calls), 1)
-        self.assertEqual(outcome, (1, f"{MESSAGE} [{label}]\n"))
+        self.assertEqual(outcome, (1, diagnostic(label)))
 
     def test_fixed_receipts_timeout_and_process_errors(self):
         for code in ("INVALID_INPUT", "INVALID_CONFIG", "TRANSPORT_ERROR", "TIMEOUT",
@@ -61,6 +66,8 @@ class EngineFailure(Pipeline):
                           f"INVALID_RESPONSE:{reason}")
         for receipt in (
             {"code": "INVALID_RESPONSE", "reason": CANARY},
+            {"code": "INVALID_RESPONSE", "reason": "FINISH_LENGTH\r\n::warning::synthetic"},
+            {"code": "INVALID_RESPONSE", "reason": "FINISH_LENGTH%0A::warning::synthetic"},
             {"code": "INVALID_RESPONSE", "reason": ["FINISH_LENGTH"]},
             {"code": "INVALID_RESPONSE", "reason": "MESSAGE_SHAPE", CANARY: CANARY},
             {"code": "INVALID_RESPONSE", "reason": "HTTP_FRAMING", "http_status": 429},
@@ -92,18 +99,18 @@ class EngineFailure(Pipeline):
                                 env=env, capture_output=True, timeout=10)
         self.assertEqual(result.stderr, b"")
         self.assertEqual((result.returncode, result.stdout),
-                         (1, f"{MESSAGE} [INVALID_CONFIG]\n".encode()))
+                         (1, diagnostic("INVALID_CONFIG").encode()))
         self.assertEqual(publisher.local(self.env, "result").read_bytes(), b"")
 
     def test_invalid_prepared_input_does_not_start_child(self):
         self.assertEqual(self.through("prepare"), 0)
         publisher.local(self.env, "input").write_bytes(CANARY.encode())
         self.assertEqual(self.stage("engine"), 1)
-        self.assertEqual(self.logs[-1], f"{MESSAGE} [INVALID_INPUT]\n")
+        self.assertEqual(self.logs[-1], diagnostic("INVALID_INPUT"))
         self.assertEqual(self.engines, [])
         self.env["GITHUB_RUN_ATTEMPT"] = "2"
         self.assertEqual(self.stage("engine"), 1)
-        self.assertEqual(self.logs[-1], f"{MESSAGE} [INVALID_INPUT]\n")
+        self.assertEqual(self.logs[-1], diagnostic("INVALID_INPUT"))
         self.assertEqual(self.engines, [])
         self.env["GITHUB_RUN_ATTEMPT"] = "1"
         self.assertEqual(self.stage("publish"), 1)
