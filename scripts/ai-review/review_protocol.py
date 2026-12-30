@@ -1,9 +1,38 @@
-"""Closed JSON vocabulary shared by the prompt, validator and public renderer."""
+"""Closed JSON vocabulary and bounded safe prose shared by prompt, validator and renderer."""
 
 import json
 import math
+import re
+import unicodedata
 
-# No provider-supplied prose is part of the public protocol.
+MAX_SUMMARY = 400
+MAX_MESSAGE = 300
+BASE_FINDING_KEYS = frozenset({"severity", "category", "remediation", "path", "line"})
+
+LONG_TOKEN = re.compile(r"[A-Za-z0-9_+/=-]{40,}")
+BENIGN_LONG_IDENT = re.compile(
+    r"(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z][a-z0-9]*(?:[-/][a-z0-9]+)+)"
+)
+SENSITIVE = re.compile(r"""
+    -----BEGIN | ssh-(?:rsa|ed25519|dss) | ecdsa-sha2 |
+    (?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza|glpat-|eyJ)[\w-]{5,} |
+    (?<![A-Za-z0-9_])(?:[sr]k_(?:live|test)_|sk-(?:or-v1|proj|ant)-)[\w-]{8,} |
+    (?<![A-Za-z0-9_])[sr]k[-_](?=[\w-]*[A-Z0-9])[\w-]{12,} |
+    (?:api|access|private|signing)[_\ -]?key | password | passwd | secret | credential |
+    authorization | bearer\s+ | (?:access|refresh|auth|session|id)[_\ -]?token |
+    (?:^|[\W_])(?:token|pwd|cookie|session[_-]?id)\s*[:=]\s*["']?[\w.-]+ |
+    비밀번호 | 인증키 |
+    [\w.+-]@[\w.-] |
+    (?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]\d{3,4}[\s.-]\d{4} |
+    (?<!\d)\d{6}-[1-4]\d{6}(?!\d) | (?<!\d)01[016789]\d{7,8}(?!\d) | 주민등록번호 |
+    (?:\d{1,3}\.){3}\d{1,3} |
+    (?<![\w:])(?:(?:[a-f0-9]{1,4}:){2,7}|(?:[a-f0-9]{1,4})?::)[a-f0-9:]{1,32}(?![\w:]) |
+    (?:https?|file|ssh|ftp):// | [a-z]:[\\/] | \\\\ | ~/ |
+    /(?:home|Users|root|tmp|etc|var|opt|proc|run|mnt|srv|workspace|private|Volumes)/ |
+    Binary\ files\ .* \ differ | GIT\ binary\ patch
+""", re.I | re.M | re.X)
+
+# Fallback Korean remedies when the model omits a per-finding message.
 ISSUES = {
     "crash": ("handle_error", "예외로 작업이 중단될 수 있습니다. 실패 경로를 처리하세요."),
     "incorrect_result": ("validate_input", "잘못된 결과가 나올 수 있습니다. 경계 입력을 검사하세요."),
@@ -56,6 +85,34 @@ class ReviewError(Exception):
             self.receipt["reason"] = reason
 
 
+def safe_text(value):
+    if any(c not in "\t\n" and unicodedata.category(c) in ("Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp")
+           for c in value):
+        return False
+    normalized = unicodedata.normalize("NFKC", value)
+    if SENSITIVE.search(normalized):
+        return False
+    for match in LONG_TOKEN.finditer(normalized):
+        if not BENIGN_LONG_IDENT.fullmatch(match.group(0)):
+            return False
+    return True
+
+
+def validate_prose(value, max_len):
+    if not isinstance(value, str):
+        raise ReviewError("INVALID_RESPONSE")
+    text = value.strip()
+    if not text or len(text) > max_len:
+        raise ReviewError("INVALID_RESPONSE")
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp") for c in text):
+        raise ReviewError("INVALID_RESPONSE")
+    if any(token in text for token in ("@", "://", "<", ">", "```", "](", "![")):
+        raise ReviewError("INVALID_RESPONSE")
+    if not safe_text(text):
+        raise ReviewError("INVALID_RESPONSE")
+    return text
+
+
 def _unique(pairs):
     obj = {}
     for key, value in pairs:
@@ -91,16 +148,21 @@ def fields(value, *names):
     return isinstance(value, dict) and value.keys() == set(names)
 
 
-def validate_findings(content, head, right, limit):
+def validate_review(content, head, right, limit):
     message = strict_json(content)
-    if not (fields(message, "reviewed_sha", "findings") and message["reviewed_sha"] == head
+    if not (isinstance(message, dict)
+            and {"reviewed_sha", "findings"} <= message.keys() <= {"reviewed_sha", "findings", "summary"}
+            and message["reviewed_sha"] == head
             and isinstance(message["findings"], list) and len(message["findings"]) <= limit):
         raise ReviewError("INVALID_RESPONSE")
+
+    summary = validate_prose(message["summary"], MAX_SUMMARY) if "summary" in message else ""
 
     private = set()
     public = {}
     for item in message["findings"]:
-        if not fields(item, "severity", "category", "remediation", "path", "line"):
+        if not (isinstance(item, dict)
+                and BASE_FINDING_KEYS <= item.keys() <= (BASE_FINDING_KEYS | {"message"})):
             raise ReviewError("INVALID_RESPONSE")
         path, line, category = item["path"], item["line"], item["category"]
         if not (item["severity"] in ("P0", "P1", "P2")
@@ -109,40 +171,60 @@ def validate_findings(content, head, right, limit):
                 and isinstance(path, str) and path in right
                 and type(line) is int and line in right[path]):
             raise ReviewError("INVALID_RESPONSE")
+        detail = validate_prose(item["message"], MAX_MESSAGE) if "message" in item else None
 
         if item["remediation"] == "private_review":
             private.add(path)
         else:
+            normalized = {
+                "severity": item["severity"], "category": category,
+                "remediation": item["remediation"], "path": path, "line": line,
+            }
+            if detail is not None:
+                normalized["message"] = detail
             key = (path, line, category)
             if key not in public or item["severity"] < public[key]["severity"]:
-                public[key] = item
+                public[key] = normalized
 
     result = [item for item in public.values() if item["path"] not in private]
     result.sort(key=lambda item: (item["severity"], item["path"], item["line"], item["category"]))
     if private:
         result.insert(0, {"category": "private_review"})
-    return result
+        summary = ""
+    return result, summary
 
 
-def render(code, head, total=None, reviewed=0, findings=None):
-    status, exit_code, summary = OUTCOMES.get(
+def validate_findings(content, head, right, limit):
+    return validate_review(content, head, right, limit)[0]
+
+
+def render(code, head, total=None, reviewed=0, findings=None, summary=""):
+    status, exit_code, headline = OUTCOMES.get(
         code, ("ERROR", 4, "자동 검토에 실패했습니다. 사람이 직접 확인하세요.")
     )
     findings = findings or []
     lines = [
         "<!-- hormia-ai-review-v1 -->", "Agent: hormia-ai-review", f"Reviewed-SHA: {head}",
-        "", summary,
+        "", headline,
     ]
-    for item in findings:
-        if item["category"] == "private_review":
-            lines.append("- 민감한 사항은 사람이 비공개로 검토하세요.")
-        else:
-            location = f"`{item['path']}:{item['line']}`"
-            priority = "P2 (참고)" if item["severity"] == "P2" else item["severity"]
-            lines.append(f"- {priority} {location} {ISSUES[item['category']][1]}")
+    if total is not None and reviewed > 0:
+        lines.append(f"검토 범위: {reviewed}/{total}개 파일")
+    if summary:
+        lines.extend(["", "### 리뷰 요약", summary])
+    if findings:
+        lines.extend(["", "### 발견 사항"])
+        for item in findings:
+            if item["category"] == "private_review":
+                lines.append("- 민감한 사항은 사람이 비공개로 검토하세요.")
+            else:
+                location = f"`{item['path']}:{item['line']}`"
+                priority = "P2 (참고)" if item["severity"] == "P2" else item["severity"]
+                detail = item.get("message") or ISSUES[item["category"]][1]
+                lines.append(f"- {priority} {location} {detail}")
     lines.append("\n이 결과는 독립된 사람의 검토와 승인을 대신하지 않습니다.")
     return exit_code, {
         "status": status, "code": code, "reviewed_sha": head,
+        "summary": summary,
         "comment": "\n".join(lines) if head else None, "findings": findings,
         "coverage": {
             "complete": status in ("PASS", "FINDINGS"),

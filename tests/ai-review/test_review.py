@@ -124,3 +124,47 @@ class ReviewTests(ReviewCase):
                 reply = completion([])
                 reply["choices"][0]["message"]["content"] = content
                 self.rejected(reply)
+
+    def test_korean_summary_and_finding_message_are_rendered_in_comment(self):
+        summary = "변경된 호출 경로를 검토했습니다. 실패 처리 누락이 1건 확인되었습니다."
+        detail = "새 함수 호출 실패 시 예외가 전파됩니다. 오류 분기를 추가하세요."
+        item = finding(message=detail)
+        code, result, _ = self.invoke(assembly(), completion([item], summary=summary))
+        self.assertEqual((code, result["status"], result["summary"]), (1, "FINDINGS", summary))
+        self.assertEqual(result["findings"], [item])
+        self.assertIn("검토 범위: 1/1개 파일", result["comment"])
+        self.assertIn("### 리뷰 요약\n" + summary, result["comment"])
+        self.assertIn("### 발견 사항\n- P1 `src/lib.rs:2` " + detail, result["comment"])
+
+        pass_summary = "변경된 파일 1개를 검토했으며 중요 결함은 발견되지 않았습니다."
+        code, result, _ = self.invoke(assembly(), completion([], summary=pass_summary))
+        self.assertEqual((code, result["status"], result["summary"]), (0, "PASS", pass_summary))
+        self.assertIn("### 리뷰 요약\n" + pass_summary, result["comment"])
+        self.assertNotIn("### 발견 사항", result["comment"])
+
+    def test_unsafe_prose_in_summary_or_message_is_rejected(self):
+        bad_texts = [
+            "", "   ", "가" * 401, "줄바꿈\n포함", "멘션 @someone",
+            "링크 https://example.invalid", "태그 <script>", "주석 <!-- x -->",
+            "코드 ```python", "마크다운 [x](y)", "이미지 ![x](y)",
+            "비밀 password = sample", "경로 /etc/passwd", "비디 \u202e숨김",
+        ]
+        for text in bad_texts:
+            with self.subTest(field="summary", text=text[:20]):
+                self.rejected(completion([], summary=text))
+        for text in bad_texts + ["가" * 301]:
+            with self.subTest(field="message", text=text[:20]):
+                self.rejected(completion([finding(message=text)]))
+
+    def test_private_review_clears_summary_and_message(self):
+        private = finding(severity="P0", category="security", remediation="private_review",
+                          message="민감한 경로 설명")
+        code, result, _ = self.invoke(
+            assembly(), completion([private], summary="민감한 문제가 발견되었습니다.")
+        )
+        self.assertEqual((code, result["status"], result["summary"]), (1, "FINDINGS", ""))
+        self.assertEqual(result["findings"], [{"category": "private_review"}])
+        self.assertNotIn("민감한 경로 설명", result["comment"])
+        self.assertNotIn("민감한 문제가 발견되었습니다", result["comment"])
+        self.assertNotIn("### 리뷰 요약", result["comment"])
+        self.assertIn("사람이 비공개로 검토", result["comment"])

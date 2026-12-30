@@ -122,8 +122,8 @@ class AssemblyTests(ReviewCase):
     def test_serialized_request_bound_is_independent_of_source_bound(self):
         data = assembly()
         data["files"] = [
-            dict(data["files"][0], path=f"src/a{i}.rs", patch="@@ -1 +1 @@\n-a\n+" + "ab " * 5000)
-            for i in range(5)
+            dict(data["files"][0], path=f"src/a{i}.rs", patch="@@ -1 +1 @@\n-a\n+" + "ab " * 17500)
+            for i in range(4)
         ]
         data["coverage"]["total_files"] = len(data["files"])
         self.assertLess(len(encoded(data)), 262144)
@@ -204,7 +204,7 @@ class FilteringTests(ReviewCase):
             ({"path": "scripts/check-docs/README.md"}, "PATH_POLICY"),
             ({"patch": None}, "PATCH_MISSING"),
             ({"patch": ""}, "PATCH_MISSING"),
-            ({"patch": "글" * 5500}, "PATCH_TOO_LARGE"),
+            ({"patch": "글" * 22000}, "PATCH_TOO_LARGE"),
             ({"patch": "@@ -1 +1 @@\n-old\n+https://example.invalid/reference"}, "TEXT_POLICY"),
             ({"patch": "@@ -1 +1 @@\n-password = sample\n+safe"}, "TEXT_POLICY"),
             ({"additions": 2}, "PATCH_INVALID"),
@@ -221,12 +221,30 @@ class FilteringTests(ReviewCase):
         self.assertEqual(code, 0)
 
     def test_allowlist_for_real_repository_layout(self):
-        for path in ("README.md", "Cargo.toml", "docs/adr/0001-example.md", "src/cognition.rs",
-                     "scripts/ai-review/review.py", "tests/ai-review/test_review.py"):
+        for path in (
+            "README.md", "Cargo.toml", "docs/adr/0001-example.md",
+            "docs/architecture/resource-model-manager.md", "src/cognition.rs",
+            "scripts/ai-review/review.py", "tests/ai-review/test_review.py",
+            "schemas/proposal/check_examples.py", "schemas/proposal/examples.v1.json",
+            "schemas/proposal/proposal.v1.schema.json",
+        ):
             with self.subTest(path=path):
                 code, result, _ = self.invoke(with_file(path=path), completion([finding(path=path)]))
                 self.assertEqual(code, 1)
                 self.assertIn("`" + path + ":2`", result["comment"])
+
+    def test_benign_long_identifiers_and_numbers_are_not_blocked(self):
+        for sample in (
+            "def test_untrusted_names_do_not_control_text_or_gates():",
+            "MAX_SAFE = 9007199254740991",
+            "MAX_I32 = 2147483647",
+            "state = rk_forgotten",
+            "def parse(token):",
+        ):
+            with self.subTest(sample=sample):
+                data = with_file(patch=f"@@ -1 +1 @@\n-old\n+{sample}")
+                code, _, _ = self.invoke(data, completion([]))
+                self.assertEqual(code, 0)
 
     def test_path_rejection_including_mentions_and_markdown(self):
         for path in (
@@ -286,7 +304,7 @@ class FilteringTests(ReviewCase):
             {"kind": "mode"}, {"kind": "binary"}, {"kind": "symlink"}, {"kind": "submodule"},
             {"kind": "missing"}, {"status": "removed"}, {"status": "renamed"},
             {"status": "unknown"}, {"patch": None}, {"patch": ""},
-            {"patch": "@@ -1 +1 @@\n-old\n+" + "글" * 5500},
+            {"patch": "@@ -1 +1 @@\n-old\n+" + "글" * 22000},
             {"patch": "@@ -1 +1 @@\n-password = " + CANARY + "\n+safe"},
             {"path": "docs/" + CANARY + "@person.md"},
             {"patch": "@@ -1 +1 @@\n-old\n+" + CANARY + "\n@@"},

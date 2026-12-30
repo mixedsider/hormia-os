@@ -212,6 +212,7 @@ class Pipeline(unittest.TestCase):
         }
         self.engines, self.models, self.logs = [], [], []
         self.findings = []
+        self.summary = None
         self.reply = lambda result: result
         self.runner = self.child
         network = patch.object(socket, "create_connection", side_effect=AssertionError("offline"))
@@ -222,9 +223,11 @@ class Pipeline(unittest.TestCase):
     def model(self, config, body):
         self.models.append(json.loads(body))
         answer = {"reviewed_sha": HEAD, "findings": self.findings}
+        if self.summary is not None:
+            answer["summary"] = self.summary
         return json.dumps({"choices": [{"finish_reason": "stop",
                                        "message": {"role": "assistant",
-                                                   "content": json.dumps(answer)}}]}).encode()
+                                                   "content": json.dumps(answer, ensure_ascii=False)}}]}).encode()
 
     def child(self, cmd, *, input, env, timeout, **options):
         self.engines.append((cmd, json.loads(input), env, timeout, options))
