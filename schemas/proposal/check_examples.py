@@ -11,6 +11,12 @@ HERE = Path(__file__).resolve().parent
 MAX_BYTES = 4096
 
 
+def parse_integer(token):
+    if token == "-0":
+        raise ValueError("negative zero JSON notation")
+    return int(token)
+
+
 def reject_number(_):
     raise ValueError("expected integer JSON notation")
 
@@ -28,8 +34,9 @@ def check_wire(raw, validator):
     if len(raw) > MAX_BYTES:
         return {"wire"}
     try:
-        value = json.loads(raw.decode("utf-8"), parse_float=reject_number,
-                           parse_constant=reject_number, object_pairs_hook=unique_object)
+        value = json.loads(raw.decode("utf-8"), parse_int=parse_integer,
+                           parse_float=reject_number, parse_constant=reject_number,
+                           object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
         return {"wire"}
     return {error.validator for error in validator.iter_errors(value)}
