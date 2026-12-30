@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapters;
+pub mod broker;
 pub mod cognition;
 pub mod cycle;
 pub mod domain;
