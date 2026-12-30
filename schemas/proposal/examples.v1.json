@@ -3,6 +3,7 @@
   {"id":"observe","expected":"VALID_SHAPE","value":{"kind":"observe","candidate_id":22,"observation_ids":[103]}},
   {"id":"sleep-no-evidence","expected":"VALID_SHAPE","value":{"kind":"sleep","candidate_id":23,"observation_ids":[]}},
   {"id":"safe-integer-boundary","expected":"VALID_SHAPE","value":{"kind":"observe","candidate_id":9007199254740991,"observation_ids":[0]}},
+  {"id":"safe-integer-boundary-reversed","expected":"VALID_SHAPE","value":{"kind":"observe","candidate_id":0,"observation_ids":[9007199254740991]}},
   {"id":"command","expected":"INVALID","keyword":"additionalProperties","value":{"kind":"observe","candidate_id":22,"observation_ids":[103],"command":"synthetic-placeholder"}},
   {"id":"approval","expected":"INVALID","keyword":"additionalProperties","value":{"kind":"observe","candidate_id":22,"observation_ids":[103],"approval":true}},
   {"id":"path","expected":"INVALID","keyword":"additionalProperties","value":{"kind":"observe","candidate_id":22,"observation_ids":[103],"path":"synthetic-placeholder"}},
@@ -15,10 +16,13 @@
   {"id":"duplicate-reference","expected":"INVALID","keyword":"uniqueItems","value":{"kind":"sleep","candidate_id":23,"observation_ids":[103,103]}},
   {"id":"nested-approval","expected":"INVALID","keyword":"type","value":{"kind":"observe","candidate_id":22,"observation_ids":[{"approval":true}]}},
   {"id":"unsafe-integer","expected":"INVALID","keyword":"maximum","value":{"kind":"observe","candidate_id":9007199254740992,"observation_ids":[103]}},
+  {"id":"unsafe-observation-integer","expected":"INVALID","keyword":"maximum","value":{"kind":"observe","candidate_id":22,"observation_ids":[9007199254740992]}},
   {"id":"negative-id","expected":"INVALID","keyword":"minimum","value":{"kind":"observe","candidate_id":22,"observation_ids":[-1]}},
   {"id":"string-id","expected":"INVALID","keyword":"type","value":{"kind":"observe","candidate_id":"22","observation_ids":[103]}},
   {"id":"duplicate-property","expected":"INVALID","keyword":"wire","raw":"{\"kind\":\"sleep\",\"kind\":\"observe\",\"candidate_id\":22,\"observation_ids\":[103]}"},
   {"id":"decimal-notation","expected":"INVALID","keyword":"wire","raw":"{\"kind\":\"observe\",\"candidate_id\":22.0,\"observation_ids\":[103]}"},
   {"id":"exponent-notation","expected":"INVALID","keyword":"wire","raw":"{\"kind\":\"observe\",\"candidate_id\":22e0,\"observation_ids\":[103]}"},
+  {"id":"negative-zero-candidate-id","expected":"INVALID","keyword":"wire","raw":"{\"kind\":\"observe\",\"candidate_id\":-0,\"observation_ids\":[103]}"},
+  {"id":"negative-zero-observation-id","expected":"INVALID","keyword":"wire","raw":"{\"kind\":\"observe\",\"candidate_id\":22,\"observation_ids\":[-0]}"},
   {"id":"trailing-value","expected":"INVALID","keyword":"wire","raw":"{\"kind\":\"observe\",\"candidate_id\":22,\"observation_ids\":[103]} {}"}
 ]
