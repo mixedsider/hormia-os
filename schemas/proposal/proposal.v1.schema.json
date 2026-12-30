@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:hormia:proposal:1.0.0",
+  "title": "Hormia Proposal v1.0.0",
+  "description": "Synthetic contract proposal. A valid shape is not evidence, approval, or permission to execute or transmit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "candidate_id", "observation_ids"],
+  "properties": {
+    "kind": {"enum": ["ensure_space", "observe", "sleep"]},
+    "candidate_id": {"$ref": "#/$defs/id"},
+    "observation_ids": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/id"},
+      "maxItems": 64,
+      "uniqueItems": true
+    }
+  },
+  "if": {"properties": {"kind": {"enum": ["ensure_space", "observe"]}}},
+  "then": {"properties": {"observation_ids": {"minItems": 1}}},
+  "$defs": {
+    "id": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+  }
+}
