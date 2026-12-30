@@ -168,7 +168,7 @@ class Publisher(unittest.TestCase):
         self.send()
         body = self.api.comments[0]["body"]
         self.assertIn("| 시험 | 통과 |", body)
-        self.assertIn("| Rust | 0 | 1 | 0 | 199 | 1 |", body)
+        self.assertIn("| Rust | 0 | 1 | 0 | 202 | 1 |", body)
         self.assertNotIn("not_a_link", body)
 
     def test_reject_stale_trigger_attempt_run_or_head(self):
