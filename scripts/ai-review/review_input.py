@@ -1,14 +1,13 @@
 """Assemble public data and RIGHT evidence from a bounded trusted snapshot only."""
 
 import re
-import unicodedata
 from collections import deque
 from dataclasses import dataclass
 
-from review_protocol import ReviewError, fields, strict_json
+from review_protocol import ReviewError, SENSITIVE, fields, safe_text, strict_json
 
 MAX_INPUT = 262144
-MAX_PATCH = 16384
+MAX_PATCH = 65536
 MAX_DOC = 8192
 MAX_COUNT = 2147483647
 
@@ -19,34 +18,15 @@ BASE_DOCS = {
 }
 ROOT_FILES = {"README.md", "AGENTS.md", "CONTRIBUTING.md", "GOVERNANCE.md", "Cargo.toml"}
 SUFFIXES = {"src": {"rs"}, "docs": {"md"}, "scripts": {"py", "sh"},
-            "tests": {"rs", "py", "sh", "md"}}
-PATH = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9_-]*/)+[A-Za-z0-9][A-Za-z0-9_-]*\.[a-z]+")
+            "tests": {"rs", "py", "sh", "md"}, "schemas": {"json", "py", "md"}}
+PATH = re.compile(
+    r"(?:[A-Za-z0-9][A-Za-z0-9_-]*/)+[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*\.[a-z]+"
+)
 RISKY_NAME = re.compile(
     r"secret|credent|password|passwd|token|private|api[_-]?key|id[_-]?(?:rsa|ed25519)|"
-    r"(?:^|[/_-])(?:env|keys?|auth|secrets?|ssh|pem|pii|users?|customer|backup|dump|logs?)"
-    r"(?=[./_-]|$)", re.I
+    r"(?:^|[./_-])(?:www\.|(?:env|keys?|auth|secrets?|ssh|pem|pii|users?|customer|backup|dump|logs?)"
+    r"(?=[./_-]|$))", re.I
 )
-SENSITIVE = re.compile(r"""
-    -----BEGIN | ssh-(?:rsa|ed25519|dss) | ecdsa-sha2 |
-    (?:gh[pousr]_|github_pat_|[sr]k[-_]|xox[baprs]-|AKIA|ASIA|AIza|glpat-|eyJ)[\w-]{5,} |
-    (?:api|access|private|signing)[_\ -]?key | password | passwd | secret | credential |
-    authorization | bearer\s+ | (?:access|refresh|auth|session|id)[_\ -]?token |
-    (?:^|[\W_])(?:token|pwd|cookie|session[_-]?id)(?:[\W_]|$) |
-    [A-Za-z0-9_+/=-]{40,} | 비밀번호 | 인증키 |
-    [\w.+-]@[\w.-] | (?:\d[.()\ -]{0,3}){8}\d | 주민등록번호 |
-    (?:\d{1,3}\.){3}\d{1,3} |
-    (?<![\w:])(?:(?:[a-f0-9]{1,4}:){2,7}|(?:[a-f0-9]{1,4})?::)[a-f0-9:]{1,32}(?![\w:]) |
-    (?:https?|file|ssh|ftp):// | [a-z]:[\\/] | \\\\ | ~/ |
-    /(?:home|Users|root|tmp|etc|var|opt|proc|run|mnt|srv|workspace|private|Volumes)/ |
-    Binary\ files\ .* \ differ | GIT\ binary\ patch
-""", re.I | re.M | re.X)
-
-
-def safe_text(value):
-    if any(c not in "\t\n" and unicodedata.category(c) in ("Cc", "Cf", "Co", "Cs", "Cn", "Zl", "Zp")
-           for c in value):
-        return False
-    return not SENSITIVE.search(unicodedata.normalize("NFKC", value))
 
 
 def safe_path(path):

@@ -48,8 +48,11 @@ def finding(**changes):
     }
 
 
-def completion(findings):
-    content = json.dumps({"reviewed_sha": HEAD, "findings": findings})
+def completion(findings, summary=None):
+    payload = {"reviewed_sha": HEAD, "findings": findings}
+    if summary is not None:
+        payload["summary"] = summary
+    content = json.dumps(payload, ensure_ascii=False)
     return {"choices": [{
         "finish_reason": "stop",
         "message": {"role": "assistant", "content": content},
@@ -99,7 +102,7 @@ class ReviewCase(unittest.TestCase):
         self.assertNotIn(CANARY, out.getvalue())
         result = json.loads(out.getvalue())
         self.assertEqual(set(result), {
-            "status", "code", "reviewed_sha", "coverage", "findings", "comment",
+            "status", "code", "reviewed_sha", "summary", "coverage", "findings", "comment",
         })
         if result["reviewed_sha"] is not None:
             comment = result["comment"]
