@@ -1,5 +1,7 @@
 //! Values crossing the synthetic Phase 1 effect boundary. No host I/O.
 
+pub mod phase2;
+
 use crate::{
     cognition::{memory::ObservationInput, motivation::ProposalEnvelope},
     domain::{Budget, Instant, Target},
