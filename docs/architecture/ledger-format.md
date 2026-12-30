@@ -16,7 +16,7 @@
 
 | 영역 | 유일한 쓰기 주체 | 지속 대상 | 전용 순번·버전 | 손실·불일치 시 처리 | 기억 삭제로 제거 가능 여부 |
 | --- | --- | --- | --- | --- | --- |
-| 독립 제어 상태 | 사람의 독립 제어 경로 | 정체성, 목적, 정책·승인·철회, P0 중지·재개, 기억 차단 기준(`Tombstone`·`Revocation`), 원장 확정점 `(confirmed_seq, confirmed_digest)`, 형식 변환 표지, 제어-감사 결속 정보(`last_transition_ref`, `binding_status`) | `control_seq`(현재 제어 순번), `stop_generation`(필수 중지 세대, `stop`마다 단조 증가), `block_seq`(독립 차단 기준 `invalidation_seq`와 동일 순번·범위), `confirmed_seq`(원장 확정점), `policy_version`, `capability_revocation_seq`(별도 능력 철회 순번을 병행하는 경우) | 판독 실패·공백·불명은 즉시 차단 및 읽기 전용 복구 | 불가 |
+| 독립 제어 상태 | 사람의 독립 제어 경로 | 정체성, 목적, 정책·승인·철회, P0 중지·재개, 기억 차단 기준(`Tombstone`·`Revocation`), 원장 확정점 `(confirmed_seq, confirmed_digest)`, 형식 변환 표지, 제어-감사 결속 정보(`last_transition_ref`, `binding_status`) | `schema_version`(독립 제어 상태의 저장 형식), `control_seq`(현재 제어 순번), `stop_generation`(필수 중지 세대, `stop`마다 단조 증가), `block_seq`(독립 차단 기준 `invalidation_seq`와 동일 순번·범위), `confirmed_seq`(원장 확정점), `policy_version`, `capability_revocation_seq`(별도 능력 철회 순번을 병행하는 경우) | 판독 실패·공백·불명은 즉시 차단 및 읽기 전용 복구 | 불가 |
 | 행동·예산 원장 | `broker` | 목적·평가·작업별 예약·정산·누계, 행동 키(`action_key`)와 정규 본문 요약, 상태 전이, 체크포인트, 단계별 시각·내구성 증거, 검증 판정, 형식 전환 레코드 | `record_seq`(원장 꼬리), `contract_version`, `impl_id`, `schema_version`, `copy_id` | 연속성·합계 불일치 시 읽기 전용 복구, 빈 원장 대체 금지 | 불가(필수 복구·감사 증거) |
 | 목표 상태 | `cycle`(독립 제어 조건부 포트) | 목표·작업 연결, 성공·폐기 조건, 기한, 검토 회차, 원자적 종결 기록 | `review_revision` | 미완료 목표는 원장과 대조한 뒤 최신 관찰로 재심사 | 목표의 인용 계보는 차단, 종결 감사 이력은 보존 |
 | 기억(경험·파생) | `cycle` | 허용된 사건·의미·절차 요약, 관계, 파생 색인·캐시 | `revision`(가설/기록 개정), `memory_id` | 삭제·차단 기준을 우선 적용하고 손실 시 추정 복원 금지 | 논리 차단 대상([기억 보존 정책](memory-retention.md)) |
@@ -25,6 +25,7 @@
 
 - `record_seq` / `confirmed_seq`(원장), `control_seq`(현재 독립 제어 순번), `expected_control_seq`(변경 명령 호출자가 제시하는 기대 제어 순번), `stop_generation`(필수 중지 세대), `expected_stop_generation`(`resume` 호출자가 제시하는 기대 중지 세대), `block_seq`(독립 차단 기준 `invalidation_seq`와 동일 순번), `capability_revocation_seq`(별도 추적 시 능력 철회), `revision`(가설 개정), `review_revision`(목표 검토 회차), `policy_version`(권한·보존 정책), `contract_version`(기능 계약), `schema_version`(저장 직렬화 형식), `impl_id`(구현 식별값), `boot_id`(부팅 세대), `copy_id`(사본 식별자)는 **서로 대체하거나 합산할 수 없다**.
 - **동일 차단 기준 매핑**: Phase 1 코드의 `block_seq`([`BlockSeq`](../../src/cognition/memory.rs))와 독립 제어 상태의 `invalidation_seq`는 **두 개의 별개 카운터가 아니라 동일한 독립 차단 기준(정정·삭제·철회 단조 순번 및 동일 영향 범위·연속성)을 가리키는 대응 명칭**이다. 어느 한쪽만 올리거나 다른 범위의 순번으로 교차 대조하면 안 된다. 별도 `capability_revocation_seq`를 두는 구현에서도 `block_seq`(`invalidation_seq`)와 혼동하지 않는다.
+- 재개 확인 발급·요청 검증·오류 우선순위·감사 결속의 정본은 [독립 오프라인 제어·복구 인터페이스 계약](offline-control.md) §3.1~§3.2, §4.3~§4.6, §6.2~§6.3이다. 이 문서에서 ‘재개 승인’과 재개 시 쌍에 결속된 ‘승인’은 독립 오프라인 제어 경로에서 발급한 사람의 명시적 `resume`용 `confirmation`을 뜻한다. 일반 `approval` 등록·철회나 그 명령의 확인으로 대체할 수 없다.
 - **`control_seq`·`stop_generation` 필수 분리 및 기대값·승인 쌍 대조**: `control_seq`는 독립 제어 상태가 변경(`stop`·`resume`·`policy`·`approval`·`restore` 등)마다 단조 증가시키는 **현재 제어 순번**이며, `stop_generation`은 `stop` 확정마다 단조 증가하는 **필수 독립 중지 세대**다. 두 카운터를 하나로 합치거나 서로 대체하지 않는다. `expected_control_seq`는 변경 명령 호출자가 제시하는 기대값(`stop`은 P0 선점을 위해 생략 또는 최신 선점 허용, 그 외 변경 명령은 필수)이며, `resume`은 **사람의 재개 승인 자체가 결속된 `(control_seq, stop_generation)` 쌍**, **요청 기대값 `(expected_control_seq, expected_stop_generation)`**, **현재 독립 제어 `(control_seq, stop_generation)`** 세 쌍 모두를 **`stop_state = active` 전이와 동일 CAS 조건에서 원자적으로 비교**한다. 어느 하나라도 생략하거나 분리 검사하는 방식은 금지하며 불일치 시 `STALE`로 거절한다. `(C, S)` 승인 후 다른 제어 변경으로 `(C+1, S)`가 되면(`stop_generation`이 `S` 그대로여도) 옛 `(C, S)` 승인은 사용할 수 없다.
 - `cycle`이 `revision`이나 `review_revision`을 올려도 독립 제어의 `block_seq`(`invalidation_seq`), `control_seq`, `stop_generation`, `confirmed_seq`는 바뀌지 않는다.
 - 실행권 원문(`capability_ref`, 일시 토큰), 비밀, 원문 모델 대화는 어느 영역에도 지속하지 않는다.
@@ -261,6 +262,8 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 
 ### 5.1 버전 정책 (`schema_version`)
 
+아래 표는 `broker` 원장 레코드에 적용한다. 독립 제어 상태의 저장 `schema_version`과 `resume` 요청의 `request_schema_version`은 원장 버전 및 `policy_version`과 분리해 각각 지원 여부를 검증한다. 요청과 저장 버전이 같을 필요는 없다. 독립 제어 상태의 버전이 누락되거나 형식이 잘못되거나 미지원(알 수 없는 미래 버전 포함)이면 판독 실패로 원본을 격리·보존하고 `READ_ONLY_RECOVERY`를 유지한다. 저장 내용을 신뢰하거나 자동 강등하거나 `active`를 노출하지 않는다. 유효한 요청으로도 이 차단을 우회할 수 없다.
+
 | 변경 유형 | 버전 변화 | 읽기 처리 | 쓰기 처리 |
 | --- | --- | --- | --- |
 | 동일 버전 | `1.0 → 1.0` | 정상 파싱·검증 | 독립 확정점 일치 시 증분 기록 |
@@ -274,7 +277,7 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 ### 5.2 검증 범위: 증분 검증 vs 전체 검증 및 동일 확정 CAS 결합
 
 - **부팅·복원·형식 변환·검증 기반 상실 시(전체 검증)**:
-  1. 독립 제어 경로에서 P0 중지, 최신 `policy_version`, `block_seq` 연속성, `confirmed_seq`/`confirmed_digest`, 형식 변환 표지(`migration_flag`)를 먼저 읽는다.
+  1. 독립 제어 경로에서 P0 중지 여부, 독립 제어 상태의 저장 `schema_version`, 최신 `policy_version`, `block_seq` 연속성, `confirmed_seq`/`confirmed_digest`, 형식 변환 표지(`migration_flag`)를 확인한다. 저장 버전을 검증하기 전에는 사본 내용을 정상 상태로 채택하지 않는다. 이 검증으로 P0 중지의 선점을 지연하지 않는다.
   2. 제네시스부터 `confirmed_seq`까지 모든 레코드의 `schema_version`, `copy_id`, `record_seq` 연속성, `prev_digest`→`record_digest` 체인, `state_digest`를 재계산한다.
   3. 키별 계약·정규 본문·상태 전이(`ActionState`, `GoalState`), `stage_timing_evidence` 결속, 목표 전 평가를 포함한 정산·누계·미결 예약을 처음부터 재계산해 대조한다.
 - **정상 운용 중(증분 검증)**:
@@ -295,7 +298,7 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 | 상태 / 장애 | 판정 | 원장 쓰기 | 자율 집행 | 원본·복구 처리 | 연계 시험 |
 | --- | --- | --- | --- | --- | --- |
 | 정상 및 확정점 일치 | `OK` | 허용(조건부) | 조건부 허용 | 정상 증분 검증 | `S04`, `S07` |
-| 미지원/미래 `schema_version` 또는 알 수 없는 `record_kind` | `UNSUPPORTED_SCHEMA` | 금지 | 금지 | 원본 격리 보존, 읽기 전용 복구 | `S14` |
+| 원장 레코드의 미지원/미래 `schema_version` 또는 알 수 없는 `record_kind` | `UNSUPPORTED_SCHEMA` | 금지 | 금지 | 원본 격리 보존, 읽기 전용 복구 | `S14` |
 | `record_digest` 불일치, UTF-8/JSON 파싱 오류, 중복/미지 필드, 크기 초과 | `CORRUPTED` | 금지 | 금지 | 원본 격리 보존, 읽기 전용 복구. 손상 레코드 자동 절단 금지 | `S14` |
 | `record_seq` 공백·중복·역행 또는 중간 레코드 유실 | `HISTORY_GAP` | 금지 | 금지 | 읽기 전용 복구. 공백 추정 보충 금지 | `S14`, `M12`, `X06` |
 | `confirmed_seq`보다 큰 여분 꼬리 2건 이상 또는 분기 사본 | `EXTRA_OR_FORK_TAIL` | 금지 | 금지 | 원본 보존, 읽기 전용 복구 | `S14` |
@@ -313,7 +316,7 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 
 - 원장 저장·CAS 대기·형식 변환·복구 검사 중에도 **P0 중지 기록 경로의 잠금을 잡지 않는다**.
 - **복구 완료(`restore`/전체 검증 통과)와 실행 재개(`resume`)는 별개 단계다**. 과거의 재개 기록, 부팅 이벤트, 승인 알림, 지연 CAS 성공, 형식 변환 완료, 복구 완료 기록은 **어느 것도 현재 P0 중지를 해제하지 못한다**.
-- P0 중지 확정마다 **`control_seq`와 필수 `stop_generation`이 함께 단조 증가**한다(`stop`은 `expected_control_seq` 없이도 선점 가능하며, 감사 쓰기 실패 시에도 중지 상태·`stop_generation` 증가를 유지하고 `unrecorded_stop` 경고를 남긴다). **`stop`과 `active` 전이에서 두 카운터를 하나로 합치거나 혼동하지 않는다**. **최종 해제(`resume`) 전 새 P0 `stop`이 확정되면 완료된 복구 기록과 검증 사본은 보존하되 중지 상태를 유지**하고, 이전 `(control_seq, stop_generation)`에 묶인 재개 승인·검증 스냅샷은 무효화한다. 또한 `(C, S)` 승인 후 다른 제어 변경으로 `(C+1, S)`가 된 경우에도(`stop_generation` 동일) 옛 `(C, S)` 승인은 무효다. 해제에는 **현재 `(control_seq, stop_generation)` 쌍 자체에 결속된 별도 사람 승인과 동일 CAS 기반의 명시적 `resume` 최종 검증**이 필수다.
+- P0 중지 확정마다 **`control_seq`와 필수 `stop_generation`이 함께 단조 증가**한다(`stop`은 요청·저장 버전 검사나 `expected_control_seq` 없이도 선점 가능하며, 감사 쓰기 실패 시에도 중지 상태·`stop_generation` 증가를 유지하고 `unrecorded_stop` 경고를 남긴다). **`stop`과 `active` 전이에서 두 카운터를 하나로 합치거나 혼동하지 않는다**. **최종 해제(`resume`) 전 새 P0 `stop`이 확정되면 완료된 복구 기록과 검증 사본은 보존하되 중지 상태를 유지**하고, 이전 `(control_seq, stop_generation)`에 묶인 재개 승인·검증 스냅샷은 무효화한다. 또한 `(C, S)` 승인 후 다른 제어 변경으로 `(C+1, S)`가 된 경우에도(`stop_generation` 동일) 옛 `(C, S)` 승인은 무효다. 해제에는 **현재 `(control_seq, stop_generation)` 쌍 자체에 결속된 별도 사람 승인과 동일 CAS 기반의 명시적 `resume` 최종 검증**이 필수다.
 - **제어-감사 양방향 결속**: 긴급 `stop`의 감사 실패 예외(`unrecorded_stop`)를 제외한 모든 변경 제어 전이는 **`(request_id, control_seq_after, stop_generation_after)`**을 제어 상태와 감사 이벤트 양쪽에 동일하게 결속한다. `binding_status == bound` 및 결속 정합성이 입증되기 전에는 `stop_state` 값과 무관하게 **`active`를 노출하지 않고** `stopped`/`READ_ONLY_RECOVERY`로 취급한다.
 - P0 중지가 먼저 기록된 상태에서 개시되지 않은 `Prepared`는 `Cancelled`로 닫고, 개시 기록(`Started`)이 남은 건은 완료 대기 없이 안전 정지·격리 후 `Checking`으로 넘긴다.
 
@@ -329,7 +332,7 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 
 ### 7.2 사람이 AI 없이 확인하는 최소 목록
 
-1. 독립 제어 상태: 현재 P0 중지 여부, 최신 `policy_version`, `block_seq` 연속성, `confirmed_seq`/`confirmed_digest`, `migration_flag` 유무.
+1. 독립 제어 상태: 저장 `schema_version` 지원 여부, 현재 P0 중지 여부, 최신 `policy_version`, `block_seq` 연속성, `confirmed_seq`/`confirmed_digest`, `migration_flag` 유무.
 2. 원장 파일/사본 정보: `schema_version`, `copy_id`, `record_seq` 범위, 체인 오류 위치(있다면 최초 불일치 번호), 여분 꼬리 개수.
 3. 미결 행동·예약 요약: `Prepared`/`Started`/`Checking`/`Review` 상태의 `action_key`, `target(id, generation)`, `reservation_id`, `unknown_held_budget`, `stage_timing_evidence` 4개 시각 존재 여부.
 4. 격리·인계 표시: `ledger_quarantine_marker`와 삭제 충돌 보류 항목(원문·비밀 제외).
@@ -348,9 +351,14 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 
 #### (나) 명시적 `resume` 최종 검증 게이트 (단독 해제)
 
+로컬 사람 인증을 거친 `resume` 요청은 버전 식별자 `request_schema_version`을 명시해야 한다. 필드 유무와 값을 정규 요청 입력 및 `request_id` 멱등성 대조에 포함한다. 기본값 대입·버전 강등·구버전 디코더 재시도는 금지한다.
+
+- 실제 독립 제어 상태 변경과 함께 재개 확인을 발급하면 같은 제어 트랜잭션에서 변경 후 확정되는 `(control_seq, stop_generation)` 쌍에 결속하고 변경과 발급 결과를 원자적으로 공개한다. 사전 조회값·예측값에 결속하거나 커밋 대기·실패 중 토큰을 발급하거나 부분 완료·사후 재결속하는 것은 금지한다.
+- 확인만 발급하면 현재 확정된 쌍에 결속하고 두 순번을 유지한다. 발급 감사를 별도 기록해도 제어-감사 결속 요건은 유지한다. 어느 경로에서도 확인 자체로 순번을 추가로 올리거나 중지를 해제하거나 재개를 허용하지 않는다. 이후 제어 변경은 옛 확인을 무효화한다.
+
 다음 조건을 **캐시 없이 최종 해제 시점에 모두 새로 검증**하고, **사람의 재개 승인 자체에 결속된 `(control_seq, stop_generation)` 쌍**, **요청 기대값 `(expected_control_seq, expected_stop_generation)`**, **현재 독립 제어 `(control_seq, stop_generation)`** 세 쌍 모두를 **`stop_state = active` 전이와 동일 CAS 조건에서 원자적으로 비교**할 때만 중지·읽기 전용 상태를 해제할 수 있다. 두 순번 중 하나라도 생략하거나 사전 조회와 최종 전이를 분리 검사하는 방식은 금지한다.
 
-1. 독립 제어 상태(`stop_state`, `control_seq`, `stop_generation`, `policy_version`, `block_seq`/`invalidation_seq`, `confirmed_seq`/`confirmed_digest`, `migration_flag`, `binding_status`) 판독이 모두 정상이며 활성 `migration_flag`가 없음.
+1. 독립 제어 상태(`schema_version`, `stop_state`, `control_seq`, `stop_generation`, `policy_version`, `block_seq`/`invalidation_seq`, `confirmed_seq`/`confirmed_digest`, `migration_flag`, `binding_status`) 판독이 모두 정상이며 활성 `migration_flag`가 없음.
 2. 복구 완료 기준과 현재 `(confirmed_seq, confirmed_digest, block_seq)`가 일치하고 이전 작성자의 지연 갱신이 차단되어 있음.
 3. 모든 미결 행동(`Checking`/`Review`)이 대조 완료되었거나 명시적으로 격리·보류 상태이며, 재개 직후 자동 재시도는 `0`건임.
 4. 현재 `policy_version`과 유효 승인 범위가 재검증되었고, 이전 중지 이전의 옛 실행권 활성 건수가 `0`건임.
@@ -361,9 +369,9 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 
 **`resume` 거절 오류 우선순위** (상위 조건 충족 시 하위 오류 대신 상위 오류 반환):
 
-1. `KEY_CONFLICT`: 동일 `request_id`에 다른 명령·인자(`expected_control_seq`, `expected_stop_generation` 포함) 제시.
-2. `DENIED` / `INVALID`: 비인가 호출자(모델 등) 또는 필수 스키마·버전·확인 토큰 누락·형식 오류.
-3. `UNAVAILABLE` / `READ_ONLY_RECOVERY`: 독립 기준·제어 상태·감사 결속 정합성 불명 또는 판독 실패.
+1. `KEY_CONFLICT`: 동일 `request_id`에 다른 명령·인자(`request_schema_version`의 유무·값, `expected_control_seq`, `expected_stop_generation`, `confirmation` 포함) 제시.
+2. `DENIED` / `INVALID`: 비인가 호출자(모델 등)는 `DENIED`. 인가된 호출자의 새 요청에서 필수 스키마·확인 토큰 누락·형식 오류 또는 `request_schema_version` 누락·형식 오류·미지원(알 수 없는 미래 버전 포함)은 `INVALID`.
+3. `UNAVAILABLE` / `READ_ONLY_RECOVERY`: 독립 기준·제어 상태·감사 결속 정합성 불명 또는 판독 실패. 요청 오류만으로 저장 상태를 손상으로 판정하지 않는다. 상위 오류를 응답해도 독립 제어 상태의 저장 버전 오류를 감지했다면 §5.1에 따라 원본 격리와 `READ_ONLY_RECOVERY`를 유지한다.
 4. `MIGRATION_ACTIVE`: 활성 `migration_flag` 존재.
 5. `STALE`: 최종 동일 CAS 비교에서 **승인 결속 쌍**, **요청 `(expected_control_seq, expected_stop_generation)`**, **현재 `(control_seq, stop_generation)`** 중 어느 하나라도 불일치(`stop` 선행으로 `(c+1, g+1)` 증가, 다른 제어 변경으로 `(C, S) → (C+1, S)` 변동, 구사본·역행 포함). **`STALE`는 `CONFLICT`보다 우선한다.**
 6. `CONFLICT`: **승인 결속 쌍**, **요청 `(expected_control_seq, expected_stop_generation)`**, **현재 `(control_seq, stop_generation)`**이 모두 일치하나 상태 전이·미결 조건이 충돌(예: 이미 `active` 상태에서 새 `request_id`로 중복 `resume` 시도).
@@ -379,6 +387,13 @@ CAS 및 형식 전환 단계의 정본은 [원장의 최신성](runtime.md#원�
 - **양 기록 완료 후 응답 유실**: 동일 `request_id` 재조회 시 중복 전이 없이 결과 확인(그 사이 새 `stop` 확정 시 현재 `stopped`·`g+1` 우선).
 
 #### (다) 최종 해제 전 `stop` 경합의 두 순서
+
+**`X22` 합성 판정 예시(모두 미실행)**
+
+- `stopped`인 `(7,3)`에서 정책 변경과 재개 확인 발급을 함께 확정하면 `(8,3)`에 결속한다. 변경 전 `(7,3)`에 묶으면 즉시 `STALE`가 되므로 금지한다. 요청 기대값도 `(8,3)`이고 나머지 조건이 충족되면 즉시 `resume`할 수 있다. 성공 시 `(9,3)`이 되며 감사 결속 확정 후에만 `active`를 노출한다.
+- 별도 경합에서 `(8,3)` 확인 후 재개 전에 다른 제어 변경으로 `(9,3)`이 되면 요청 기대값을 `(9,3)`으로 갱신해도 옛 확인은 `STALE`다. 새 P0 `stop`이 먼저 확정되면 `(9,4)`에서 중지를 유지하고 지연 `resume`을 `STALE`로 거절한다.
+- `(7,3)`에서 확인만 발급하면 `(7,3)`을 유지한다. 커밋 대기·실패 또는 일반 승인·철회만으로는 사용 가능한 재개 확인이 생기지 않는다.
+- 인가된 새 요청의 `request_schema_version` 누락·형식 오류·미지원은 `INVALID`다. 독립 제어 상태의 `schema_version` 누락·형식 오류·미지원은 유효한 요청에도 원본 격리와 `READ_ONLY_RECOVERY`를 요구한다. 두 오류가 함께 감지되면 `INVALID`를 응답하고 격리·차단을 유지한다.
 
 | 경합 순서 (복구 완료 ↔ `stop` ↔ `resume`) | 사건 순서 | 기대 상태·보존 결과 | 후속 요구 및 금지 결과 |
 | --- | --- | --- | --- |

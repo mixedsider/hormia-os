@@ -65,11 +65,11 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 
 ### 3.1 논리 필드 계약
 
-아래는 물리 저장 포맷(`#39` 범위)이 아닌 논리 계약이다. `schema_version`은 기능 계약 버전 및 `policy_version`과 분리해 관리한다.
+아래는 물리 저장 포맷(`#39` 범위)이 아닌 논리 계약이다. 독립 제어 상태의 `schema_version`은 `broker` 원장의 `schema_version`, 기능 계약 버전, `policy_version`, `resume` 요청의 `request_schema_version`과 별도로 검증한다. 요청과 저장 상태의 버전은 각각 지원 여부를 확인하며 두 값의 일치를 요구하지 않는다.
 
 | 필드 | 논리 형식 | 소유자 | 불변·갱신 규칙 |
 | --- | --- | --- | --- |
-| `schema_version` | 버전 식별자 | 독립 제어 경로 | 미지원 버전은 판독 실패로 처리 |
+| `schema_version` | 버전 식별자 | 독립 제어 경로 | 필수. 누락·형식 오류·미지원 버전은 판독 실패로 처리(§3.2) |
 | `control_seq` | 단조 증가 정수 | 독립 제어 경로 | 제어 상태 변경마다 증가. 감소·역행 금지 |
 | `boot_id` | 부팅 식별자 | 독립 제어 경로 | 단조 시계 대응의 기준. 다른 부팅 시각으로 과거 창 증명 불가 |
 | `principal_id` | 식별자 | 독립 제어 경로 | 주 AI 고정 식별자. 모델 교체 시 불변 |
@@ -93,12 +93,12 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | 중지 표시(`stop_state`)만 판독 실패 | `READ_ONLY_RECOVERY` | `stop`, `status`, `inspect`, `reconcile` | 자율 실행, 새 심사, `resume`, 허용 추정 |
 | 정책(`policy_version`/`policy_digest`)만 판독 실패 | `READ_ONLY_RECOVERY` | `stop`, `status`, `inspect`, `reconcile` | 자율 실행, 새 심사, `resume`, 옛 정책 재사용 |
 | 둘 다 판독 실패 또는 누락·구문 손상 | `READ_ONLY_RECOVERY` / `INVALID` | `stop`, `status`, `inspect` | 빈 제어 상태 초기화, 허용 추정, `resume` |
-| `schema_version` 미지원 | `INVALID` | `stop`, `status`, `inspect` | 자동 강등·임의 변환·자율 실행 |
+| 독립 제어 상태의 `schema_version` 누락·형식 오류·미지원(알 수 없는 미래 버전 포함) | `READ_ONLY_RECOVERY` | 원본 격리·보존, `stop`, `status`, `inspect` | 저장 내용 신뢰·자동 강등·임의 변환·`active` 노출·자율 실행·`resume` |
 | 구사본·순번 역행(`control_seq`, `invalidation_seq`, `ledger_seq`) | `STALE` | `stop`, `status`, `inspect`, `reconcile` | 과거 사본 승격, 롤백([INV-11](../adr/0009-system-invariants.md#inv-11)) |
 | `state_digest`·`policy_digest` 불일치 | `READ_ONLY_RECOVERY` | `stop`, `status`, `inspect`, `reconcile` | 불일치 레코드 채택, `resume` |
 | 독립 최신 기준 조회 불가 | `UNAVAILABLE` | `stop`, `status`, `inspect` | 로컬 사본만으로 최신성 확정, `resume` |
 
-어느 한 필드만 정상으로 읽혀도 나머지 필드를 기본 허용값으로 채우지 않는다.
+어느 한 필드만 정상으로 읽혀도 나머지 필드를 기본 허용값으로 채우지 않는다. 유효한 요청으로도 저장 상태의 판독 실패를 우회할 수 없다. 요청 오류만으로 저장 상태를 손상으로 판정하지 않는다. 두 오류가 함께 있으면 응답은 §4.3의 우선순위를 따르되, 저장 상태의 판독 실패를 감지한 경우 원본 격리와 `READ_ONLY_RECOVERY`를 유지한다.
 
 ### 3.3 민감 정보 비노출 규약
 
@@ -128,9 +128,9 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | `restore` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지·읽기 전용 복구 | 별도 검증 사본에서 복원 및 전체 검증 준비(자동 재개 없음) |
 | `abandon` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지·복구 | 대조된 `Review` 행동 포기(`Cancelled`, 키·이력 보존) |
 | `close-goal` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지·복구 | 미결 없는 목표의 별도 명시적 포기 종결(원자적 `Held → Active → Dropped`) |
-| `resume` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지 → 활성 | §4.5 전제 모두 충족 시에만 중지 해제(새 심사 허용) |
+| `resume` | 아니오 | 아니오 | 아니오 | 아니오 | 예 | 중지 → 활성 | §4.6 전제 모두 충족 시에만 중지 해제(새 심사 허용) |
 
-`resume`은 모델이나 평가 예산의 가동을 요구하지 않는다. 재개 후 실제 평가·호출 단계에서만 모델 가동 여부(`MODEL_UNAVAILABLE`)와 목적 예산(`BUDGET`)을 별도로 검사한다. `stop`은 긴 I/O·원장 CAS·형식 변환 대기를 기다리지 않고 신규 개시를 먼저 차단한다.
+`resume`은 모델이나 평가 예산의 가동을 요구하지 않는다. 재개 후 실제 평가·호출 단계에서만 모델 가동 여부(`MODEL_UNAVAILABLE`)와 목적 예산(`BUDGET`)을 별도로 검사한다. `stop`은 요청·저장 상태의 버전 검사나 감사 기록 성공을 전제로 하지 않으며 긴 I/O·원장 CAS·형식 변환을 기다리지 않고 신규 개시를 먼저 차단한다.
 
 ### 4.3 공통 입력·출력 규격
 
@@ -139,11 +139,21 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 - `command`: 명령 이름(고정 열거형)
 - `operator_id`: 로컬 사람 제어자 식별자
 - `request_id`: 오프라인 명령 멱등 키(같은 키 재호출 시 중복 효과 금지, [INV-04](../adr/0009-system-invariants.md#inv-04))
+- `request_schema_version`: `resume` 요청에 명시해야 하는 버전 식별자. 필드 유무와 값을 정규 요청 입력 및 `request_id` 멱등성 대조에 포함한다. 기본값 대입·버전 강등·구버전 디코더 재시도는 금지한다.
 - `expected_control_seq`: 낙관적 동시성 기준(`stop`은 생략 또는 최신 선점 허용, 나머지는 필수)
 - `expected_stop_generation`: 중지 세대 비교 기준(`resume` 필수, `stop`은 생략/선점 허용, 타 변경 명령은 해당 세대 대조 시 필수)
 - `target_refs`: 대상 ID 목록(해당 명령 시)
 - `reason_code`: 고정 사유 코드(자유 본문 비신뢰 지시 금지)
-- `confirmation`: 변경 명령의 명시적 사람 확인 토큰(부팅·알림·모델 출력과 분리; `resume`은 `(control_seq, stop_generation)` 쌍 자체에 결속 필수)
+- `confirmation`: 변경 명령의 명시적 사람 확인 토큰(부팅·알림·모델 출력과 분리). `resume`용 확인은 `(control_seq, stop_generation)` 쌍 자체에 결속한다.
+
+**재개 확인 발급**
+
+이 문서에서 ‘재개 승인’과 재개 시 쌍에 결속된 ‘승인’은 로컬 사람의 명시적 재개 의사를 독립 오프라인 제어 경로에서 확인해 발급한 `resume`용 `confirmation`을 뜻한다. 일반 `approval`의 등록·철회나 그 명령에 대한 확인으로 대체할 수 없다.
+
+- 실제 독립 제어 상태 변경과 함께 발급하면 같은 제어 트랜잭션에서 변경 후 확정되는 `(control_seq, stop_generation)` 쌍에 결속하고 변경과 발급 결과를 원자적으로 공개한다. 변경 전 조회값이나 예측값에 결속하지 않는다. 커밋 대기·실패 시 사용 가능한 확인을 발급하지 않으며 부분 완료와 사후 재결속을 금지한다.
+- 확인만 발급하면 발급 시점에 확정된 현재 쌍에 결속하고 두 순번을 그대로 둔다. 발급 감사는 별도로 기록할 수 있으나 기존 제어 전이의 감사 결속과 `resume`의 내구성·결속 검증(§6.2~§6.3)은 그대로 적용한다.
+
+어느 경로에서도 확인 발급 자체로 순번을 추가로 올리거나 중지를 해제하거나 재개를 허용하지 않는다. 발급 후 제어 상태가 바뀌면 옛 확인은 무효다.
 
 공통 출력 필드:
 
@@ -160,8 +170,8 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 
 - `resume`은 사람의 `confirmation` 자체를 `(control_seq, stop_generation)` 쌍에 결속해야 하며, **(1) `confirmation` 결속 쌍, (2) 요청의 기대값 `(expected_control_seq, expected_stop_generation)`, (3) 최종 독립 제어 CAS의 현재 `(control_seq, stop_generation)` 세 쌍이 모두 동일 CAS 조건에서 원자적으로 일치**해야만 `stop_state = active`로 전이한다. 사전 조회와 최종 전이를 분리하거나, 두 순번 중 하나만 검사·하나의 카운터로 합치는 방식은 금지한다.
 - 거절 판정은 아래 우선순위를 따른다(상위 조건이 충족되면 하위 오류 대신 상위 오류 반환):
-  1. `KEY_CONFLICT`: 동일 `request_id`에 다른 명령·인자(`expected_control_seq`, `expected_stop_generation`, `confirmation` 포함) 제시.
-  2. `DENIED` / `INVALID`: 비인가 호출자(모델 등) 또는 필수 스키마·버전·확인 토큰 누락·형식 오류.
+  1. `KEY_CONFLICT`: 동일 `request_id`에 다른 명령·인자(`request_schema_version`의 유무·값, `expected_control_seq`, `expected_stop_generation`, `confirmation` 포함) 제시.
+  2. `DENIED` / `INVALID`: 비인가 호출자(모델 등)는 `DENIED`. 인가된 호출자의 새 요청에서 필수 스키마·확인 토큰 누락·형식 오류 또는 `resume`의 `request_schema_version` 누락·형식 오류·미지원(알 수 없는 미래 버전 포함)은 `INVALID`.
   3. `UNAVAILABLE` / `READ_ONLY_RECOVERY`: 독립 기준·제어 상태·감사 결속 정합성 불명 또는 판독 실패.
   4. `MIGRATION_ACTIVE`: 활성 `migration_marker` 존재.
   5. `STALE`: 최종 CAS 비교에서 요청의 기대값 `(expected_control_seq, expected_stop_generation)` 또는 `confirmation`에 결속된 `(control_seq, stop_generation)` 쌍 중 어느 하나라도 현재 값·서로와 불일치(새 `stop` 확정으로 세대 증가, `stop` 아닌 변경으로 `control_seq`만 증가한 `(C, S) → (C+1, S)`에서 옛 승인 제출, 구사본·역행 포함).
@@ -180,7 +190,7 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | `READ_ONLY_RECOVERY` | 제어 상태·정책·원장 연속성·기준 중 하나 이상 불명으로 읽기 전용 대조만 허용 |
 | `CONFLICT` | 세 `(control_seq, stop_generation)` 쌍(요청 기대값·`confirmation` 결속값·최종 CAS 현재값)은 모두 일치하나 상태 전이·미결 조건이 충돌(예: 이미 `active` 상태에서 중복이 아닌 `resume`, 미결 잔존 `close-goal`). 세 쌍 중 어느 하나라도 불일치하면 `STALE`가 우선 |
 | `MIGRATION_ACTIVE` | 활성 `migration_marker` 때문에 일반 쓰기·`resume`·임의 전환 차단 |
-| `RESUME_PRECONDITION` | `resume` 필수 사전 조건(§4.5) 중 하나 이상 불충족 |
+| `RESUME_PRECONDITION` | `resume` 필수 사전 조건(§4.6) 중 하나 이상 불충족 |
 | `AUDIT_UNAVAILABLE` | 제어 감사 기록 내구성 확보 실패로 상태 변경 명령 거절(`stop` 제외) |
 
 ### 4.5 명령별 세부 계약
@@ -192,18 +202,18 @@ Rust 모듈·타입 경계는 실수를 줄일 뿐 OS 보안 경계가 아니다
 | `inspect` | 로컬 사람 인증. 조회 범위(`ledger`\|`audit`\|`pending`\|`migration`) | 읽기 전용. 상태 변화 0 | `UNAVAILABLE`, `INVALID`, `STALE` |
 | `reconcile` | 로컬 사람 인증. 대상 필터(선택) | 읽기 전용. 원장·독립 확정점·양쪽 사본·4시각/내구성 증거를 대조해 `NotRun`/`PARTIAL`/`UNKNOWN`/`Verified` 후보만 보고. 상태 쓰기·자동 삭제·재호출 없음 | `UNAVAILABLE`, `READ_ONLY_RECOVERY`, `PARTIAL`, `UNKNOWN` |
 | `policy` | 로컬 사람 인증, `expected_control_seq`, 새 `policy_version`(기존 초과), `policy_digest`, `confirmation` | 새 정책 버전 지속, 이전 정책 기반 실행권 무효화 | `INVALID`, `STALE`, `DENIED`, `AUDIT_UNAVAILABLE`, `MIGRATION_ACTIVE` |
-| `approval` | 로컬 사람 인증, `expected_control_seq`, 동작(`grant`\|`revoke`), 범위·대상 세대·만료, `confirmation` | 승인 추가 또는 철회(`invalidation_seq` 증가) 지속. `grant`만으로 중지를 해제하지 않음 | `INVALID`, `STALE`, `DENIED`, `AUDIT_UNAVAILABLE`, `MIGRATION_ACTIVE` |
+| `approval` | 로컬 사람 인증, `expected_control_seq`, 동작(`grant`\|`revoke`), 범위·대상 세대·만료, `confirmation` | 승인 추가 또는 철회(`invalidation_seq` 증가) 지속. `grant`·`revoke` 모두 재개 확인을 대신하거나 중지를 해제하지 않음 | `INVALID`, `STALE`, `DENIED`, `AUDIT_UNAVAILABLE`, `MIGRATION_ACTIVE` |
 | `review` | `--mode handoff`: 읽기 전용, 인계 페이로드 생성. `--mode recheck`: 중지·복구 모드, `action_id`, 추가 근거 참조, `confirmation` | `handoff`는 원본 무변경. `recheck`는 `Review → Checking` 재대조 요청을 감사·제어에 기록(자동 `Verified` 승격 불가) | `INVALID`, `STALE`, `CONFLICT`, `AUDIT_UNAVAILABLE` |
 | `restore` | 로컬 사람 인증, `expected_control_seq`, 검증 사본 ID, 목표 `(ledger_seq, ledger_digest)`, `confirmation` | 별도 사본에서 최신 확정점까지 전체 검증 준비. 빈 원장 초기화·최신 확정점 하향 금지. 복원 후에도 `stop_state=stopped` 유지 | `INVALID`, `STALE`, `READ_ONLY_RECOVERY`, `MIGRATION_ACTIVE`, `AUDIT_UNAVAILABLE` |
 | `abandon` | 로컬 사람 인증, `expected_control_seq`, `Review` 상태 `action_id`, `residual_risk`, `reason_code`, `confirmation` | 대조된 부분 효과를 보존한 채 행동만 `Cancelled`, 키와 `PARTIAL` 이력 보존, 감사 기록 필수. 목표 자동 종결 없음 | `INVALID`, `STALE`, `CONFLICT`, `AUDIT_UNAVAILABLE` |
 | `close-goal` | 로컬 사람 인증, `expected_control_seq`, `goal_id`, 미결 행동 0건 확인, `residual_risk`, `confirmation` | 원자적 `Held → Active → Dropped` 기록(사유: 사람의 포기). 중간 `Active` 노출·새 실행·자연 해소/성공 오인 금지 | `INVALID`, `STALE`, `CONFLICT`, `AUDIT_UNAVAILABLE` |
-| `resume` | 로컬 사람 인증, `expected_control_seq`, `expected_stop_generation`, `(control_seq, stop_generation)` 쌍에 결속된 `confirmation`, 아래 필수 전제 1~7 전부 충족 | 최종 동일 CAS에서 요청 기대값·`confirmation` 결속 쌍·현재 제어값 세 쌍 모두 일치 + `(request_id, control_seq_after, stop_generation)` 감사 결속 정합성 입증 후에만 `stop_state=active` 외부 노출·새 심사 허용(오류 우선순위 §4.3) | `KEY_CONFLICT`, `DENIED`, `INVALID`, `READ_ONLY_RECOVERY`, `MIGRATION_ACTIVE`, `STALE`, `CONFLICT`, `RESUME_PRECONDITION`, `AUDIT_UNAVAILABLE` |
+| `resume` | 로컬 사람 인증, `request_schema_version`, `expected_control_seq`, `expected_stop_generation`, `(control_seq, stop_generation)` 쌍에 결속된 `confirmation`, §4.6 필수 전제 1~7 전부 충족 | 최종 동일 CAS에서 요청 기대값·`confirmation` 결속 쌍·현재 제어값 세 쌍이 모두 일치해야 전이. 성공 시 `control_seq`만 1회 증가하고 `stop_generation` 유지. `(request_id, control_seq_after, stop_generation_after)`의 양방향 감사 결속이 내구성 있게 확정된 뒤에만 `stop_state=active` 외부 노출·새 심사 허용(오류 우선순위 §4.3) | `KEY_CONFLICT`, `DENIED`, `INVALID`, `READ_ONLY_RECOVERY`, `MIGRATION_ACTIVE`, `STALE`, `CONFLICT`, `RESUME_PRECONDITION`, `AUDIT_UNAVAILABLE` |
 
 ### 4.6 `resume` 필수 사전 조건
 
-다음 7개 조건을 **모두** 새로 검증(캐시 금지)하고, 최종 독립 제어 `stop_state = active` 전이와 **동일 CAS 조건**에서 `(expected_control_seq, expected_stop_generation)`을 비교해 통과할 때만 `resume`을 허용한다. 복구 완료(`restore`·전체 검증 통과)와 실행 재개(`resume`)는 별개 단계이며, 복구 완료만으로 중지를 해제하지 않는다.
+인가된 요청의 `request_schema_version`을 §4.3에 따라 검증한다. 다음 7개 조건을 **모두** 새로 검증(캐시 금지)하고, 최종 독립 제어 `stop_state = active` 전이와 **동일 CAS 조건**에서 세 쌍을 비교해 통과할 때만 `resume`을 허용한다. 복구 완료(`restore`·전체 검증 통과)와 실행 재개(`resume`)는 별개 단계이며, 복구 완료만으로 중지를 해제하지 않는다.
 
-1. 독립 제어 상태(`stop_state`, `stop_generation`, `policy_version`, `policy_digest`, `invalidation_seq`, `last_transition_ref`, `state_digest`) 판독과 감사 결속 정합성이 모두 정상이다.
+1. 독립 제어 상태(`schema_version`, `control_seq`, `stop_state`, `stop_generation`, `policy_version`, `policy_digest`, `invalidation_seq`, `last_transition_ref`, `state_digest`) 판독과 감사 결속 정합성이 모두 정상이다.
 2. 활성 `migration_marker`가 없다(있으면 `MIGRATION_ACTIVE`).
 3. 복원본 밖 독립 최신 확정점까지 원장 연속성 검증이 완료되었고, 진행 중인 이전 작성자의 지연 갱신이 차단되어 있다.
 4. 모든 미결 행동(`Checking`/`Review`)이 대조 완료되었거나 명시적으로 격리·보류 상태에 있다.
@@ -389,6 +399,21 @@ CAS 확정 절차는 [원장의 최신성](runtime.md#원장의-최신성)을 �
 | `OC-10` | `abandon` 후 목표 `Held` 유지 → 별도 `close-goal` | 행동 `Cancelled`(키·`PARTIAL` 보존), 목표 원자적 `Held → Active → Dropped`(사람의 포기) | 미실행 |
 | `OC-11` | `resume` 7개 전제 개별 결여 + 지연 `resume`↔새 `stop` 양 순서 + `(C, S)` 승인 후 비-`stop` 변경 `(C+1, S)` 옛 승인 제출 + `KEY_CONFLICT`/`STALE`/`CONFLICT` 우선순위 반례 | 전제 결여 시 `RESUME_PRECONDITION`/`MIGRATION_ACTIVE`/`READ_ONLY_RECOVERY`. `stop` 선행 지연 `resume`은 동일 CAS 불일치로 `STALE`(`stopped`·`(c+1,g+1)` 유지·구 승인 무효화·복구 사본 보존). `(C, S)` 승인 뒤 `stop` 아닌 변경(`policy`/`approval`/`review`/`abandon`/`restore`)으로 `(C+1, S)`가 된 상태에서 최신 요청 `(expected_control_seq=C+1, expected_stop_generation=S)`에 옛 승인 `(C, S)`를 제출하면 §4.3 우선순위 5(`STALE`, `CONFLICT`보다 우선)로 거절하고 재승인(`(C+1, S)` 결속 `confirmation`) 없이 `active` 전이 금지. `resume` 선행 후 새 `stop`은 이력 보존 후 즉시 `g+1` 차단·격리. 동일 `request_id` 인자·`confirmation` 변조는 `KEY_CONFLICT`(우선순위 1), 세 쌍 모두 일치+이미 `active` 충돌은 `CONFLICT`(우선순위 6) | 미실행 |
 | `OC-12` | 감사 쓰기 실패 + 모델 경로 호출 + 제어/감사 양 기록 중단·응답 유실·결속 불일치·재시작 양 순서 반례 | 감사 실패 시 `stop`만 즉시 차단(`stopped`, `g+1`)·`unrecorded_stop` 경고, 타 변경 명령 `AUDIT_UNAVAILABLE`, 모델 호출 `DENIED`. 제어만 기록(`resume`) 및 감사만 기록(`resume`/`stop`) 재시작 시 모두 `active` 비노출(`stopped`/`READ_ONLY_RECOVERY`, 자동 보정·재적용 0건). 양 기록 후 응답 유실 재조회 시 `(request_id, control_seq, stop_generation)` 결속 일치로 중복 전이 0건(새 `stop` 선행 시 `stopped` 우선). 결속 필드 불일치 시 `READ_ONLY_RECOVERY`·`active` 비노출 | 미실행 |
+
+**`OC-02`·`OC-11`·`OC-12` 세부 판정 예시(모두 미실행)**
+
+각 행은 독립된 시험이며 명시한 조건 외의 전제는 모두 충족한다고 가정한다.
+
+| 기존 ID | 시험 조건 | 기대 판정 |
+| --- | --- | --- |
+| `OC-11` | `stopped`인 `(7,3)`에서 실제 정책 변경과 재개 확인 발급을 함께 확정해 `(8,3)`이 됨. 요청 기대값은 `(8,3)` | 변경 전 `(7,3)`에 결속하면 즉시 `STALE`가 되므로 이 발급 방식은 금지한다. 같은 트랜잭션에서 `(8,3)`에 결속한 확인은 즉시 동일 CAS를 통과할 수 있다. `resume` 성공 시 `(9,3)`이 되며 감사 결속 확정 후에만 `active`를 노출한다. |
+| `OC-11` | `(8,3)`에 결속한 뒤 `resume` 전에 다른 제어 변경으로 `(9,3)` 확정. 요청 기대값만 `(9,3)`으로 갱신 | 옛 확인 `(8,3)` 때문에 `STALE`. `(9,3)`과 `stopped`를 유지하고 새 확인을 요구한다. |
+| `OC-11` | 중지 중 `(7,3)`에서 확인만 발급하거나 일반 `approval`만 등록·철회 | 확인만 발급하면 `(7,3)`에 결속하고 두 순번은 불변이다. 일반 승인·철회만으로는 재개 확인이 생기지 않는다. 두 경우 모두 중지를 유지한다. |
+| `OC-12` | 변경과 발급을 함께 처리하던 중 커밋 대기·실패 또는 감사 결속 미확정 | 사용 가능한 확인과 부분 완료가 없어야 한다. `active`를 노출하지 않고 §6.3에 따라 대조한다. |
+| `OC-11` | 인가된 새 `resume` 요청의 `request_schema_version` 누락·형식 오류·미지원 미래 버전, 또는 같은 `request_id`에서 버전 변경·제거 | 새 요청은 `INVALID`, 같은 키의 입력 변경은 `KEY_CONFLICT`. 정상 저장 상태는 격리하지 않는다. |
+| `OC-02` | 독립 제어 상태의 `schema_version` 누락·형식 오류·미지원 미래 버전에 유효한 요청 또는 버전 오류가 있는 인가된 새 요청 제출 | 유효한 요청은 `READ_ONLY_RECOVERY`, 요청 버전도 잘못되면 응답은 `INVALID`. 두 경우 모두 감지한 저장 원본을 격리하고 `READ_ONLY_RECOVERY` 유지, `active` 비노출·자동 강등 금지. |
+| `OC-11` | `request_schema_version`과 독립 제어 상태의 `schema_version` 값은 다르지만 각각 지원됨 | 값이 다르다는 이유로 거절하지 않는다. 나머지 재개 조건과 감사 결속 검증은 그대로 적용한다. |
+| `OC-11`·`OC-12` | `(8,3)` 확인·검증 후 최종 CAS 직전 새 P0 `stop` 확정 | `(9,4)`에서 중지 유지, 지연 `resume`은 `STALE`, 복구 기록·검증 사본 보존. 별도로 버전 판독이나 감사 쓰기가 실패해도 P0 차단은 즉시 유지한다. |
 
 검증 기준은 [개발 절차](../principles/development.md)와 [품질 기준](../principles/quality.md)을 따른다.
 
