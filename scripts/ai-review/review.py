@@ -9,7 +9,7 @@ import sys
 
 from openrouter import model_content, post, request_body, settings
 from review_input import MAX_INPUT, assemble
-from review_protocol import ReviewError, render, validate_review
+from review_protocol import ReviewError, render, unwrap_model_content, validate_findings
 
 
 def arguments(argv):
@@ -53,7 +53,7 @@ def run(argv, env, stdin):
         body = request_body(config, head, snapshot)
         content = model_content(post(config, body))
         try:
-            findings, summary = validate_review(content, head, snapshot.right, config.limit)
+            findings = validate_findings(unwrap_model_content(content), head, snapshot.right, config.limit)
         except ReviewError:
             raise ReviewError("INVALID_SCHEMA") from None
         if not snapshot.complete:
@@ -64,7 +64,7 @@ def run(argv, env, stdin):
             code = "P2_ONLY"
         else:
             code = "FINDINGS"
-        return render(code, head, total, len(snapshot.files), findings, summary)
+        return render(code, head, total, len(snapshot.files), findings)
     except ReviewError as error:
         if diagnostic and error.receipt is not None:
             return 4, error.receipt

@@ -109,7 +109,7 @@ class ReviewTests(ReviewCase):
     def test_strict_content_json_even_when_an_empty_result_is_present(self):
         valid = json.dumps({"reviewed_sha": HEAD, "findings": []})
         invalid = [
-            "", "null", "{}", "[]", valid + " " + CANARY, "```json\n" + valid + "\n```",
+            "", "null", "{}", "[]", valid + " " + CANARY,
             valid.replace(HEAD, BASE), valid.replace(HEAD, HEAD[:7]),
             valid.replace(HEAD, HEAD.upper()), valid.replace(HEAD, "@someone"),
             valid.replace("[]", "null"), valid.replace("[]", "{}"),
@@ -125,21 +125,75 @@ class ReviewTests(ReviewCase):
                 reply["choices"][0]["message"]["content"] = content
                 self.rejected(reply)
 
-    def test_korean_summary_and_finding_message_are_rendered_in_comment(self):
-        summary = "변경된 호출 경로를 검토했습니다. 실패 처리 누락이 1건 확인되었습니다."
-        detail = "새 함수 호출 실패 시 예외가 전파됩니다. 오류 분기를 추가하세요."
-        item = finding(message=detail)
-        code, result, _ = self.invoke(assembly(), completion([item], summary=summary))
-        self.assertEqual((code, result["status"], result["summary"]), (1, "FINDINGS", summary))
-        self.assertEqual(result["findings"], [item])
-        self.assertIn("검토 범위: 1/1개 파일", result["comment"])
-        self.assertIn("### 리뷰 요약\n" + summary, result["comment"])
-        self.assertIn("### 발견 사항\n- P1 `src/lib.rs:2` " + detail, result["comment"])
+    def test_only_whole_exact_json_fence_is_accepted(self):
+        reply = completion([finding()])
+        message = reply["choices"][0]["message"]
+        valid = json.dumps(json.loads(message["content"]), indent=2)
+        fenced = f"```json\n{valid}\n```"
+        for content in (fenced, (fenced + "\n").replace("\n", "\r\n")):
+            with self.subTest(content_format="CRLF" if "\r" in content else "LF"):
+                message["content"] = content
+                code, result, connection = self.invoke(assembly(), reply)
+                self.assertEqual((code, result["status"], result["findings"]), (1, "FINDINGS", [finding()]))
+                connection.request.assert_called_once()
+        for i, content in enumerate((
+            "설명\n" + fenced, fenced + "\n설명", fenced + "\n" + fenced,
+            f"```json\n{valid}\n{valid}\n```", fenced[:-3],
+            fenced.replace("```json", "```"), fenced.replace("```json", "```JSON"),
+            fenced.replace("```json", "````json"), fenced.replace("```json", "```json "),
+            " " + fenced, fenced + " ", fenced.replace(valid, valid[:-1]),
+        )):
+            with self.subTest(case=i):
+                message["content"] = content
+                self.rejected(reply)
+        message["content"] = fenced
+        reply["choices"][0]["finish_reason"] = "length"
+        self.rejected(reply)
 
-        pass_summary = "변경된 파일 1개를 검토했으며 중요 결함은 발견되지 않았습니다."
-        code, result, _ = self.invoke(assembly(), completion([], summary=pass_summary))
-        self.assertEqual((code, result["status"], result["summary"]), (0, "PASS", pass_summary))
-        self.assertIn("### 리뷰 요약\n" + pass_summary, result["comment"])
+    def test_exact_fence_keeps_schema_right_sha_and_private_checks(self):
+        for i, payload in enumerate((
+            json.dumps({"reviewed_sha": BASE, "findings": []}),
+            json.dumps({"reviewed_sha": HEAD, "findings": [finding(line=1)]}),
+            f'{{"reviewed_sha":"{HEAD}","findings":[],"findings":[]}}',
+            json.dumps({"reviewed_sha": HEAD, "findings": [finding()]}).replace('"line": 2', '"line": 1, "line": 2'),
+            json.dumps({"reviewed_sha": HEAD, "findings": [finding(
+                category="privacy", remediation="private_review", message="멘션 @someone")]}),
+        )):
+            with self.subTest(case=i):
+                reply = completion([])
+                reply["choices"][0]["message"]["content"] = f"```json\n{payload}\n```"
+                self.rejected(reply)
+
+    def test_public_summary_uses_verified_verdict_count_and_coverage(self):
+        summary = "전체 통과로 판단합니다."
+        detail = "수정 없이 병합 가능"
+        remedy = "예외로 작업이 중단될 수 있습니다. 실패 경로를 처리하세요."
+        item = finding(message=detail)
+        complete = assembly()
+        partial = assembly()
+        partial["files"].extend(dict(partial["files"][0], path=f"src/example{i}.rs") for i in range(7))
+        partial["coverage"] = {"complete": False, "total_files": 9}
+        for data, exit_code, verdict, coverage in ((complete, 1, "FINDINGS", "1/1"),
+                                                    (partial, 2, "PARTIAL", "8/9")):
+            with self.subTest(verdict=verdict):
+                code, result, _ = self.invoke(data, completion([item], summary=summary))
+                self.assertEqual((code, result["status"]), (exit_code, verdict))
+                self.assertNotIn(detail, result["comment"])
+                self.assertEqual(result["findings"], [finding()])
+                expected = f"판정: {verdict} · 검토 범위: {coverage}개 파일 · 공개 지적: 1건"
+                self.assertEqual(result["summary"], expected)
+                self.assertIn("### 리뷰 요약\n" + expected, result["comment"])
+                self.assertNotIn(summary, result["comment"])
+                self.assertNotIn("(PASS)", result["comment"])
+                self.assertIn("### 발견 사항\n- P1 `src/lib.rs:2` " + remedy, result["comment"])
+                _, without_prose, _ = self.invoke(data, completion([finding()]))
+                self.assertEqual(result, without_prose)
+
+        code, result, _ = self.invoke(complete, completion([], summary="임의의 모델 요약"))
+        expected = "판정: PASS · 검토 범위: 1/1개 파일 · 공개 지적: 0건"
+        self.assertEqual((code, result["status"], result["summary"]), (0, "PASS", expected))
+        self.assertIn("### 리뷰 요약\n" + expected, result["comment"])
+        self.assertNotIn("임의의 모델 요약", result["comment"])
         self.assertNotIn("### 발견 사항", result["comment"])
 
     def test_unsafe_prose_in_summary_or_message_is_rejected(self):
@@ -159,9 +213,10 @@ class ReviewTests(ReviewCase):
     def test_private_review_clears_summary_and_message(self):
         private = finding(severity="P0", category="security", remediation="private_review",
                           message="민감한 경로 설명")
-        code, result, _ = self.invoke(
-            assembly(), completion([private], summary="민감한 문제가 발견되었습니다.")
-        )
+        reply = completion([private], summary="민감한 문제가 발견되었습니다.")
+        message = reply["choices"][0]["message"]
+        message["content"] = f'```json\n{message["content"]}\n```'
+        code, result, _ = self.invoke(assembly(), reply)
         self.assertEqual((code, result["status"], result["summary"]), (1, "FINDINGS", ""))
         self.assertEqual(result["findings"], [{"category": "private_review"}])
         self.assertNotIn("민감한 경로 설명", result["comment"])

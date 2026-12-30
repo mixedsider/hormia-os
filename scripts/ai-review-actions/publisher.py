@@ -18,9 +18,16 @@ from github_api import GitHub, number, require, sha
 from reservation import confirm, reserve
 from review_input import assemble
 from review_protocol import (DIAGNOSTIC_CODES, HTTP_STATUSES, INVALID_RESPONSE_REASONS,
-                             ReviewError, encode, render, strict_json, validate_review)
+                             ReviewError, encode, render, strict_json, validate_findings)
 from snapshot import build
 from source import LABEL, MARKER, bot, context, verify
+
+
+ENGINE_ANNOTATIONS = frozenset(
+    DIAGNOSTIC_CODES | {"PROCESS_ERROR"}
+    | {f"INVALID_RESPONSE:{reason}" for reason in INVALID_RESPONSE_REASONS}
+    | {f"HTTP_ERROR:{status}" for status in HTTP_STATUSES}
+)
 
 
 def output(env, name, value):
@@ -40,25 +47,18 @@ def checked_result(status, result, data, limit):
     require(number(status, 0) <= 2 and result["reviewed_sha"] == head)
     items = result["findings"]
     require(isinstance(items, list) and len(items) <= limit)
-    summary = result.get("summary")
-    require(isinstance(summary, str))
     private = [{"category": "private_review"}]
-    has_private = items[:1] == private
-    public = items[1:] if has_private else items
-    if has_private:
-        require(summary == "")
+    public = items[1:] if items[:1] == private else items
     payload = {"reviewed_sha": head, "findings": public}
-    if summary:
-        payload["summary"] = summary
-    canonical, checked_summary = validate_review(encode(payload), head, snapshot.right, limit)
-    require(public == canonical and summary == checked_summary)
+    # Require the canonical findings, not merely valid model input. Legacy free prose is not canonical.
+    require(public == validate_findings(encode(payload), head, snapshot.right, limit))
     reviewed = len(snapshot.files)
     if not reviewed:
         code = "NO_REVIEWABLE_FILES"
-        require(not items and summary == "")
+        require(not items)
     elif result["code"] in ("REQUEST_TOO_LARGE", "UNSAFE_CONTEXT"):
         code, reviewed = result["code"], 0
-        require(not items and summary == "")
+        require(not items)
     elif not snapshot.complete:
         code = "INCOMPLETE_COVERAGE"
     elif not items:
@@ -67,7 +67,7 @@ def checked_result(status, result, data, limit):
         code = "P2_ONLY"
     else:
         code = "FINDINGS"
-    exit_code, expected = render(code, head, snapshot.total, reviewed, items, summary)
+    exit_code, expected = render(code, head, snapshot.total, reviewed, items)
     require(status == exit_code and encode(result) == encode(expected))
     return expected["comment"]
 
@@ -201,8 +201,10 @@ def main(stage, env, *, key=None):
     except Exception:
         # Inputs, request bodies and remote exceptions must never reach the log.
         failure = "INVALID_CONFIG"
-    suffix = f" [{failure}]" if stage == "engine" else ""
-    print("AI review stopped. Manual review required." + suffix)
+    print("AI review stopped. Manual review required.")
+    if stage == "engine":
+        label = failure if type(failure) is str and failure in ENGINE_ANNOTATIONS else "PROCESS_ERROR"
+        print(f"::error::{label}")
     return 1
 
 

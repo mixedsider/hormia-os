@@ -12,6 +12,8 @@ class RequestTests(ReviewCase):
         default = "meta/muse-ember-1.1"
         for value, expected in [
             (None, default), ("", default), ("  \t\n", default),
+            (default, default), (default + ":free", default + ":free"),
+            (default.upper(), default.upper()), (default + "-next", default + "-next"),
             ("other-vendor/Next_2.0", "other-vendor/Next_2.0"),
             ("other/provider-1:free", "other/provider-1:free"),
         ]:
@@ -21,6 +23,12 @@ class RequestTests(ReviewCase):
                 self.assertEqual(code, 0)
                 body = request_json(connection)
                 self.assertEqual(body["model"], expected)
+                cap = (8192, 1.25, 5) if expected == default else (2048, 1, 4)
+                self.assertEqual(body["max_tokens"], cap[0])
+                self.assertEqual(body["provider"]["max_price"], {
+                    "prompt": cap[1], "completion": cap[2], "request": 0.01,
+                })
+                self.assertEqual(connection.request.call_count, 1)
                 self.assertEqual(body["reasoning"], {"effort": "medium", "exclude": True})
                 self.assertIn("At most 5 findings", body["messages"][0]["content"])
 
@@ -83,10 +91,10 @@ class RequestTests(ReviewCase):
         })
         self.assertEqual(body["provider"], {
             "allow_fallbacks": False, "require_parameters": True, "data_collection": "deny",
-            "max_price": {"prompt": 1, "completion": 4, "request": 0.01},
+            "max_price": {"prompt": 1.25, "completion": 5, "request": 0.01},
         })
         self.assertIs(body["stream"], False)
-        self.assertEqual(body["max_tokens"], 2048)
+        self.assertEqual(body["max_tokens"], 8192)
         self.assertEqual(body["reasoning"]["effort"], "low")
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertLessEqual(len(request.kwargs["body"]), 65536)
@@ -95,6 +103,7 @@ class RequestTests(ReviewCase):
         rules, user = body["messages"]
         self.assertEqual((rules["role"], user["role"]), ("system", "user"))
         self.assertIn("At most 2 findings", rules["content"])
+        self.assertIn("Do not include summary, per-finding message, or other prose.", rules["content"])
         self.assertNotIn(injection, rules["content"])
         self.assertNotIn(doc["content"], rules["content"])
         self.assertEqual(json.loads(user["content"]), {
