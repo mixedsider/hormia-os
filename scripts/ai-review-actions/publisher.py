@@ -17,8 +17,9 @@ sys.path[:0] = [str(HERE), str(ENGINE), str(HERE.parent / "agent-policy")]
 from github_api import GitHub, number, require, sha
 from reservation import confirm, reserve
 from review_input import assemble
-from review_protocol import (DIAGNOSTIC_CODES, HTTP_STATUSES, INVALID_RESPONSE_REASONS,
-                             ReviewError, encode, render, strict_json, validate_findings)
+from review_protocol import (DIAGNOSTIC_CODES, FINISH_CODES, HTTP_STATUSES, INVALID_RESPONSE_REASONS,
+                             MAX_DECLARED_BYTES, MAX_HTTP_RESPONSE, MAX_MODEL_CONTENT, MAX_RECEIVE_MS,
+                             MAX_USAGE_TOKENS, ReviewError, encode, render, strict_json, validate_findings)
 from snapshot import build
 from source import LABEL, MARKER, bot, context, verify
 
@@ -28,6 +29,15 @@ ENGINE_ANNOTATIONS = frozenset(
     | {f"INVALID_RESPONSE:{reason}" for reason in INVALID_RESPONSE_REASONS}
     | {f"HTTP_ERROR:{status}" for status in HTTP_STATUSES}
 )
+MODEL_RESULTS = frozenset({"NO_FINDINGS", "P2_ONLY", "FINDINGS", "INCOMPLETE_COVERAGE"})
+FINISH_ANNOTATIONS = frozenset(FINISH_CODES.values()) | {"FINISH_UNKNOWN"}
+DIAGNOSTIC_MAX = {
+    "http_body_bytes": MAX_HTTP_RESPONSE, "http_declared_bytes": MAX_DECLARED_BYTES,
+    "http_observed_min_bytes": MAX_HTTP_RESPONSE + 1, "envelope_leading_ws_bytes": MAX_HTTP_RESPONSE,
+    "content_bytes": MAX_HTTP_RESPONSE, "content_leading_ws_bytes": MAX_HTTP_RESPONSE,
+    "input_tokens": MAX_USAGE_TOKENS, "output_tokens": MAX_USAGE_TOKENS,
+    "reasoning_tokens": MAX_USAGE_TOKENS, "receive_ms": MAX_RECEIVE_MS,
+}
 
 
 def output(env, name, value):
@@ -91,6 +101,52 @@ def failure_label(result):
     return "PROCESS_ERROR"
 
 
+def diagnostic_notice(metrics, outcome, files):
+    """Validate the child boundary before constructing a workflow command."""
+    require(type(metrics) is dict and files > 0 and metrics.keys() <= (
+        DIAGNOSTIC_MAX.keys() | {"finish", "reviewed_files"}))
+    require(type(metrics.get("reviewed_files")) is int and metrics["reviewed_files"] == files)
+    numbers: dict[str, int] = {"reviewed_files": files}
+    for key, limit in DIAGNOSTIC_MAX.items():
+        if key in metrics:
+            value = metrics[key]
+            if type(value) is not int or not 0 <= value <= limit:
+                raise ValueError
+            numbers[key] = value
+    finish = metrics.get("finish")
+    if "finish" in metrics:
+        require(type(finish) is str and finish in FINISH_ANNOTATIONS)
+    body = numbers.get("http_body_bytes")
+    content = numbers.get("content_bytes")
+    declared = numbers.get("http_declared_bytes")
+    observed_min = numbers.get("http_observed_min_bytes")
+    if declared is not None and observed_min is not None:
+        require(observed_min <= declared)
+    if body is not None:
+        require(declared is None and observed_min is None)
+    if content is not None:
+        require(body is not None and content <= body)
+    for key, ceiling in (("envelope_leading_ws_bytes", body), ("content_leading_ws_bytes", content)):
+        if key in numbers:
+            require(ceiling is not None and numbers[key] <= ceiling)
+    if metrics.keys() & {"input_tokens", "output_tokens", "reasoning_tokens", "finish"}:
+        require(body is not None)
+    if outcome == "HTTP_RESPONSE_TOO_LARGE":
+        require((declared is not None and declared > MAX_HTTP_RESPONSE and observed_min is None)
+                or (declared is None and observed_min == MAX_HTTP_RESPONSE + 1))
+    elif outcome == "MODEL_CONTENT_TOO_LARGE":
+        require(finish == "STOP" and content is not None and content > MAX_MODEL_CONTENT)
+    elif outcome in MODEL_RESULTS:
+        require(finish == "STOP" and content is not None and 0 < content <= MAX_MODEL_CONTENT)
+    elif outcome == "INVALID_SCHEMA":
+        require(finish == "STOP" and content is not None and content <= MAX_MODEL_CONTENT)
+    elif outcome.startswith("HTTP_ERROR"):
+        require(body is None and observed_min is None)
+    elif outcome.startswith("INVALID_RESPONSE:FINISH_") and finish is not None:
+        require(outcome == f"INVALID_RESPONSE:{finish}")
+    return " ".join(f"{key}={value}" for key, value in sorted(metrics.items()))
+
+
 def run_engine(env, limit, key):
     if key is None or {"GH_TOKEN", "GITHUB_TOKEN", "OPENROUTER_API_KEY"}.intersection(env):
         return "INVALID_CONFIG"
@@ -107,6 +163,7 @@ def run_engine(env, limit, key):
              "AI_REVIEW_MAX_FINDINGS": str(limit), "OPENROUTER_API_KEY": key}
     # Create before launch. Timeout, crash and malformed responses all spend this attempt.
     try:
+        failure = notice = None
         with local(env, "result").open("xb") as stream:
             try:
                 process = subprocess.run(
@@ -120,10 +177,28 @@ def run_engine(env, limit, key):
             status = process.returncode
             require(type(status) is int and status in (0, 1, 2, 4))
             result = strict_json(process.stdout)
+            require(type(result) is dict)
+            has_diagnostics = "diagnostics" in result
+            metrics = result.pop("diagnostics", None)
             if status == 4:
-                return failure_label(result)
-            checked_result(status, result, data, limit)
-            stream.write(encode([status, result]))
+                failure = outcome = failure_label(result)
+                if outcome == "PROCESS_ERROR":
+                    return outcome
+            else:
+                checked_result(status, result, data, limit)
+                outcome = result["code"]
+            if has_diagnostics:
+                require(status == 4 or outcome in MODEL_RESULTS)
+                files = (len(assemble(raw, head, data["base_sha"]).files) if status == 4
+                         else result["coverage"]["reviewed_files"])
+                notice = diagnostic_notice(metrics, outcome, files)
+            else:
+                require(outcome not in MODEL_RESULTS | {"HTTP_RESPONSE_TOO_LARGE", "MODEL_CONTENT_TOO_LARGE"})
+            if status != 4:
+                stream.write(encode([status, result]))
+        if notice:
+            print(f"::notice::AI_REVIEW response {notice}")
+        return failure
     except Exception:
         return "PROCESS_ERROR"
 

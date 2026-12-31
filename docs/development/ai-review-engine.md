@@ -149,12 +149,21 @@ ASCII 영숫자 묶음을 점·밑줄·하이픈 한 개로 연결한다. 앞뒤
 `prompt=1`, `completion=4`, `request=0.01`을 유지한다. 단위는 입력·출력 각각
 **백만 토큰당 USD**, 요청은 건당 USD다. Ember의 입력 16000토큰, 출력 8192토큰으로
 추산하면 `16000 × 1.25 / 10⁶ + 8192 × 5 / 10⁶ + 0.01`로 약 0.0710 USD다.
-토큰 상한을 높여도 요청·응답 바이트 한도는 그대로이며, 응답이 65536바이트를 넘으면
-`RESPONSE_TOO_LARGE`로 실패한다. 라우팅 단가 제한과 추정액만으로
+토큰 상한과 요청 본문 192 KiB 한도는 별개다. 응답에는 아래 두 바이트 한도를 적용한다.
+라우팅 단가 제한과 추정액만으로
 호출 전 실제 과금액이나 무과금을 보장할 수 없다. 운영자가 별도로 계정·키의 강제
 지출 상한과 잔여 예산을 확인하고 확인할 수 없으면 활성화하지 않는다. 오류도 시도로 센다.
 
 ## 모델 응답과 공개 결과
+
+1. HTTP 응답 본문은 전송 프레이밍을 제외하고 262144바이트(256 KiB)까지 허용한다.
+   유효한 `Content-Length`가 한도를 넘으면 본문을 읽기 전에 실패한다. 길이 선언이 없는
+   경우에는 청크 전송만 허용한다. 선언·프레이밍이 충돌하거나 본문이 선언 길이와 다르면
+   거부한다. 본문은 최대 262145바이트까지만 읽으며 한도 초과는 `HTTP_RESPONSE_TOO_LARGE`다.
+2. 유효한 봉투에서 추출한 `message.content`는 UTF-8 65536바이트(64 KiB)까지 허용한다.
+   JSON 이스케이프를 해석한 문자열을 사용하며, 공백이나 코드 펜스를 제거하기 전에 센다.
+   이 한도 초과는 `MODEL_CONTENT_TOO_LARGE`다. 추론 등 허용 부가정보는 HTTP 본문
+   한도에 포함되지만 모델 내용 한도에는 포함되지 않는다.
 
 HTTP 200 JSON의 단일 `choices` 항목에서 `finish_reason=stop`인 `assistant` 메시지의
 문자열 `content`만 해석한다. 오류, 거절, 도구·함수 호출, 잘림, 불명확한 종료와
@@ -232,15 +241,30 @@ Reviewed-SHA: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 | 1 | `FINDINGS` | `FINDINGS` | 전체 범위에서 P0/P1 또는 비공개 인적 검토 후보가 있다 |
 | 2 | `PARTIAL` | `INCOMPLETE_COVERAGE`, `NO_REVIEWABLE_FILES`, `UNSAFE_CONTEXT`, `INPUT_TOO_LARGE`, `REQUEST_TOO_LARGE` | 누락이 있어 사람이 확인한다 |
 | 3 | `SKIPPED` | `DISABLED` | 비활성으로 호출하지 않았다 |
-| 4 | `ERROR` | `INVALID_ARGUMENTS`, `INVALID_CONFIG`, `INVALID_INPUT`, `TIMEOUT`, `TRANSPORT_ERROR`, `HTTP_ERROR`, `RESPONSE_TOO_LARGE`, `INVALID_RESPONSE`, `INTERNAL_ERROR` | 실패를 보존하고 사람이 확인한다 |
+| 4 | `ERROR` | `INVALID_ARGUMENTS`, `INVALID_CONFIG`, `INVALID_INPUT`, `TIMEOUT`, `TRANSPORT_ERROR`, `HTTP_ERROR`, `HTTP_RESPONSE_TOO_LARGE`, `MODEL_CONTENT_TOO_LARGE`, `INVALID_RESPONSE`, `INTERNAL_ERROR` | 실패를 보존하고 사람이 확인한다 |
 
-### 게시 단계 전용 실패 진단
+### 게시 단계 전용 진단
 
 신뢰 게시자가 사용하는 `--diagnostic` 모드에서만 `INVALID_RESPONSE` 수신증에
 고정 `reason`을 붙인다. 게시자는 정확한 스키마와 허용 목록을 확인한 뒤 GitHub Actions
-오류 annotation에 `INVALID_RESPONSE:<reason>` 같은 고정 진단만 기록한다.
-임의 필드, 값, 헤더, 본문, 예외 원문은 기록하지 않는다. 일반 CLI 출력, 종료 코드 4,
-검토 실패와 미게시는 그대로다.
+오류 annotation에 `INVALID_RESPONSE:<reason>` 같은 고정 코드를 기록한다. 정상·실패의
+관측치는 다음 항목만 notice annotation으로 기록하며, 결과 파일과 PR 댓글에는 넣지 않는다.
+
+| 필드 | 의미 |
+| --- | --- |
+| `http_body_bytes` | 프레이밍이 완료된 HTTP 본문의 실제 바이트 |
+| `http_declared_bytes` | 실제 크기를 확인하지 못했을 때 유효한 길이 선언에서 얻은 수치. 최대 12자리 |
+| `http_observed_min_bytes` | 초과 또는 불완전 수신에서 확인된 본문 바이트의 하한. 최대 262145 |
+| `content_bytes` | 추출한 모델 내용의 처리 전 UTF-8 바이트 |
+| `envelope_leading_ws_bytes`, `content_leading_ws_bytes` | 각각 수신 봉투와 추출한 내용의 맨 앞 JSON 공백(SP, HT, LF, CR) 바이트 |
+| `input_tokens`, `output_tokens`, `reasoning_tokens` | `usage`에 제공된 `prompt_tokens`, `completion_tokens`, `completion_tokens_details.reasoning_tokens` 정수. 각각 0~1000000 |
+| `finish` | 정규화된 종료 사유의 고정 매핑: `STOP`, `FINISH_LENGTH`, `FINISH_FILTERED`, `FINISH_TOOL`, `FINISH_ERROR`, `FINISH_UNKNOWN` |
+| `receive_ms`, `reviewed_files` | POST 시작부터 수신 종료·중단까지의 단조 시계 경과(0~45000 ms), 요청 대상으로 선택한 파일 수 |
+
+관측하지 못한 값은 추정하지 않는다. 검증하지 못한 공급자 토큰 수는 생략한다.
+비정상 진단, 임의 키, 문자열 주입, 불리언·음수·범위를 벗어난 수치, 입력과 다른 파일 수를
+받으면 게시자는 `PROCESS_ERROR`로 중단한다. 자유문구, 헤더 원문, 본문, 추론 내용, 인증 및
+예외 원문은 기록하지 않는다. 일반 CLI 스키마와 실패의 종료 코드 4, 미게시는 그대로다.
 
 | 검사 경계 | 고정 사유 |
 | --- | --- |

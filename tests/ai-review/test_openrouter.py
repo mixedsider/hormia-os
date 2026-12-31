@@ -1,10 +1,13 @@
 """The network boundary is always replaced before enabling the engine."""
 
 import http.client
+import io
 import json
 import ssl
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
 
-from support import BASE, CANARY, ENV, HEAD, ReviewCase, assembly, completion, encoded, request_json
+from support import ARGS, BASE, CANARY, ENV, HEAD, ReviewCase, assembly, completion, encoded, request_json, review
 
 
 class RequestTests(ReviewCase):
@@ -112,7 +115,7 @@ class RequestTests(ReviewCase):
         })
         self.assertNotIn(injection, result["comment"])
         connection.getresponse.assert_called_once_with()
-        connection.getresponse.return_value.read.assert_called_once_with(65537)
+        connection.getresponse.return_value.read.assert_called_once_with(262145)
 
     def test_key_coincidence_in_context_never_sends(self):
         data = assembly()
@@ -121,6 +124,92 @@ class RequestTests(ReviewCase):
 
 
 class ResponseTests(ReviewCase):
+    def chunked_wire(self, wire, *, diagnostic=False):
+        reads = []
+
+        class Stream(io.BytesIO):
+            def read(self, size: int | None = -1):
+                reads.append(size)
+                if size is None or size < 0:
+                    raise AssertionError("unbounded payload read")
+                return super().read(size)
+
+        class Socket:
+            def makefile(self, mode):
+                return Stream(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                              b"Transfer-Encoding: chunked\r\n\r\n" + wire)
+
+        out, err = io.StringIO(), io.StringIO()
+        with (patch.object(http.client, "HTTPSConnection") as https,
+              redirect_stdout(out), redirect_stderr(err)):
+            connection = https.return_value
+            connection.response_class = http.client.HTTPResponse
+
+            def response():
+                received = connection.response_class(Socket())
+                received.begin()
+                self.addCleanup(received.close)
+                return received
+
+            connection.getresponse.side_effect = response
+            args = ["--diagnostic", *ARGS] if diagnostic else ARGS
+            status = review.main(args, ENV, io.BytesIO(encoded(assembly())))
+            connection.request.assert_called_once()
+        self.assertEqual(err.getvalue(), "")
+        self.assertNotIn(CANARY, out.getvalue())
+        return status, json.loads(out.getvalue()), reads
+
+    def test_actual_chunk_decoder_rejects_invalid_framing(self):
+        raw = encoded(completion([]))
+        start = f"{len(raw):x}\r\n".encode() + raw
+        for wire, expected in ((start + b"\r\n0\r\n\r\n", "NO_FINDINGS"),
+                               (start + b"xx0\r\n\r\n", "INVALID_RESPONSE"),
+                               (start + b"\r\n0\r\n", "INVALID_RESPONSE"),
+                               (b"-1\r\n" + start, "INVALID_RESPONSE")):
+            with self.subTest(expected=expected):
+                _, result, _ = self.chunked_wire(wire)
+                self.assertEqual(result["code"], expected)
+
+    def test_actual_chunk_extensions_follow_rfc_9112(self):
+        raw = encoded(completion([]))
+        size = f"{len(raw):x}".encode()
+        for extension in (b" \t; \tflag\t; foo \t= \tbar",
+                          b';quoted="a; b\\\"\\\\\t\x80";empty=""', b';many' * 10000):
+            with self.subTest(valid_size=len(extension)):
+                wire = size + extension + b"\r\n" + raw + b"\r\n00 \t; last = token\r\n\r\n"
+                status, result, _ = self.chunked_wire(wire, diagnostic=True)
+                self.assertEqual((status, result.get("code")), (0, "NO_FINDINGS"))
+        for i, bad in enumerate((b";", b"; =value", b";flag=", b';x="open', b';x="end\\',
+                                 b';x="a"junk', b";flag ", b";flag=token ", b" ", b';x="\x7f"',
+                                 b';x="' + b"a" * 65000, b';x=' + b'a' * 65536)):
+            with self.subTest(invalid_case=i):
+                for first, last in ((size + bad, b"0"), (size, b"0" + bad)):
+                    wire = first + b"\r\n" + raw + b"\r\n" + last + b"\r\n\r\n"
+                    status, result, _ = self.chunked_wire(wire, diagnostic=True)
+                    self.assertEqual((status, result.get("code"), result.get("reason")),
+                                     (4, "INVALID_RESPONSE", "HTTP_FRAMING"))
+
+    def test_actual_chunk_truncation_counts_only_received_payload(self):
+        for complete, expected in ((b"", 3), (b"2;tag=x\r\nab\r\n3\r\ncde\r\n", 8)):
+            with self.subTest(observed=expected):
+                status, result, _ = self.chunked_wire(complete + b"5\r\nabc", diagnostic=True)
+                self.assertEqual((status, result.get("code")), (4, "TRANSPORT_ERROR"))
+                self.assertEqual(set(result), {"code", "diagnostics"})
+                metrics = result["diagnostics"]
+                self.assertEqual(metrics.get("http_observed_min_bytes"), expected)
+                self.assertEqual(set(metrics), {"http_observed_min_bytes", "receive_ms", "reviewed_files"})
+
+    def test_actual_chunk_decoder_stops_after_one_byte_over_limit(self):
+        raw = encoded(completion([]))
+        for size in (262143, 262144, 262145, 400000):
+            with self.subTest(size=size):
+                wire = f"{size:x}\r\n".encode() + raw.ljust(size) + b"\r\n0\r\n\r\n"
+                _, result, reads = self.chunked_wire(wire)
+                if size <= 262144:
+                    self.assertEqual((result["code"], reads), ("NO_FINDINGS", [size, 2]))
+                else:
+                    self.assertEqual((result["code"], reads), ("HTTP_RESPONSE_TOO_LARGE", [262145]))
+
     def test_documented_native_completed_with_normalized_stop(self):
         reply = completion([])
         reply["choices"][0].update(index=0, logprobs=None, native_finish_reason="completed")
@@ -185,13 +274,26 @@ class ResponseTests(ReviewCase):
         ):
             with self.subTest(headers=headers):
                 self.rejected(raw, headers=headers)
-        connection = self.rejected(raw, "RESPONSE_TOO_LARGE",
-                                   headers={**media, "Content-Length": "65537"})
-        connection.getresponse.return_value.read.assert_not_called()
-        chunked = {**media, "Transfer-Encoding": "chunked"}
-        self.rejected(raw.ljust(65537), "RESPONSE_TOO_LARGE", headers=chunked)
-        code, _, _ = self.invoke(assembly(), raw.ljust(65536), headers=chunked)
-        self.assertEqual(code, 0)
+
+    def test_small_review_with_large_metadata_and_http_byte_boundaries(self):
+        reply = completion([])
+        reply["choices"][0]["message"]["reasoning"] = CANARY + "x" * 100000
+        raw = encoded(reply)
+        media = {"Content-Type": "application/json"}
+        for size in (262143, 262144, 262145):
+            for chunked in (False, True):
+                with self.subTest(size=size, chunked=chunked):
+                    headers = {**media, **({"Transfer-Encoding": "chunked"} if chunked
+                                          else {"Content-Length": str(size)})}
+                    status, result, connection = self.invoke(assembly(), raw.ljust(size), headers=headers)
+                    expected = (0, "NO_FINDINGS") if size <= 262144 else (4, "HTTP_RESPONSE_TOO_LARGE")
+                    self.assertEqual((status, result["code"]), expected)
+                    connection.request.assert_called_once()
+                    read = connection.getresponse.return_value.read
+                    if size > 262144 and not chunked:
+                        read.assert_not_called()
+                    else:
+                        read.assert_called_once_with(262145)
 
     def test_incomplete_refused_tool_and_malformed_completions(self):
         for reason in (None, "", "length", "content_filter", "tool_calls", "error", "cancelled"):
