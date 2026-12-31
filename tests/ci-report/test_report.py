@@ -13,13 +13,13 @@ class Advisory(unittest.TestCase):
         path = ROOT / "tests/catalog/ci-report.json"
         self.assertTrue(path.is_file(), "Missing trusted Korean catalog")
         catalog = report.catalog()
-        self.assertEqual(sum(k == "rust" for k, _ in catalog), 199)
+        self.assertEqual(sum(k == "rust" for k, _ in catalog), 202)
         self.assertEqual(sum(k == "harness" for k, _ in catalog), 7)
-        self.assertEqual(len(set(catalog.values())), 206)
+        self.assertEqual(len(set(catalog.values())), 209)
         for description in catalog.values():
             self.assertRegex(description, "[가-힣]")
         body = report.advisory({k: "passed" for k in catalog})
-        self.assertIn("| Rust | 199 | 0 | 0 | 0 | 0 |", body)
+        self.assertIn("| Rust | 202 | 0 | 0 | 0 | 0 |", body)
         self.assertIn("| 하네스 | 7 | 0 | 0 | 0 | 0 |", body)
         for (_, name), description in catalog.items():
             self.assertIn(description, body)
@@ -34,7 +34,7 @@ class Advisory(unittest.TestCase):
         self.assertIn(f"| 실패 | `{motivation}` |", body)
         self.assertIn("계보", report.catalog()["rust", memory])
         self.assertIn("탐색", report.catalog()["rust", motivation])
-        self.assertIn("| Rust | 1 | 1 | 0 | 197 | 0 |", body)
+        self.assertIn("| Rust | 1 | 1 | 0 | 200 | 0 |", body)
 
     def test_ignored_unknown_and_missing_are_distinct(self):
         body = report.advisory({
@@ -46,7 +46,7 @@ class Advisory(unittest.TestCase):
         self.assertIn("참고", body)
         self.assertIn("미등록", body)
         self.assertIn("미관측", body)
-        self.assertIn("| Rust | 1 | 0 | 1 | 198 | 1 |", body)
+        self.assertIn("| Rust | 1 | 0 | 1 | 201 | 1 |", body)
         self.assertIn("| 하네스 | 0 | 1 | 0 | 6 | 0 |", body)
         self.assertIn("무시 | `cargo_built_binary`", body)
         self.assertNotIn("not_public", body)
