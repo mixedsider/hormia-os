@@ -1,0 +1,19 @@
+{
+  "definition": {
+    "name": "cache.move.v1",
+    "description": "공간 부족 시 재생성 캐시 하나만 다른 시험 볼륨으로 옮긴다. 보호 원본은 제외한다.",
+    "input": {"task_id": "id", "action_id": "id", "item_id": "id", "generation": "id", "from": "volume", "to": "volume"},
+    "output": {"action_id": "id", "status": "action_status", "item_id": "id", "processed_bytes": "bytes", "evidence_ref": "id"},
+    "permissions": ["from.cache.read", "from.cache.remove", "to.create_new", "to.reread", "from.status", "to.status"],
+    "side_effects": {"create_copy": true, "remove_source_after_match": true, "require_durable_destination": true, "overwrite": false, "external_transfer": false},
+    "resource_cost": {"max_ms": 60000, "max_read_bytes": 8589934592, "max_write_bytes": 3221225472, "max_item_bytes": 2147483648, "max_tokens": 0},
+    "errors": ["INVALID", "DENIED", "BUDGET", "STOPPED", "UNAVAILABLE", "STALE", "KEY_CONFLICT", "PARTIAL", "UNKNOWN"],
+    "verification": ["source_absent", "destination_content_and_size", "required_metadata", "durable_file_and_directory_entries", "durable_source_removal", "both_effects_before_deadline", "protected_unchanged", "remeasure_free_bytes"],
+    "recovery": "reconcile_ledger_and_both_volumes_before_transition"
+  },
+  "registration":{"provider":"synthetic","program":"cache","build":1,"version":1,"adapter":1,"generation":1,"contract":1,"route":"static","review":"approved","evidence":"approved","enabled":true,"supported":["synthetic"]},
+  "envelope": {
+    "capability_ref": "opaque",
+    "key": "id"
+  }
+}

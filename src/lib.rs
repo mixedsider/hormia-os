@@ -5,4 +5,5 @@ pub mod broker;
 pub mod cognition;
 pub mod cycle;
 pub mod domain;
+pub mod interface;
 pub mod ports;

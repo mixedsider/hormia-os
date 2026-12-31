@@ -91,6 +91,12 @@ pub struct Lease {
     window: Window,
 }
 
+impl Lease {
+    pub(crate) fn policy_version(&self) -> u64 {
+        self.fence.policy_version
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Window {
     boot: u64,
@@ -163,10 +169,13 @@ impl From<ResumeFailure> for Error {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+// Copied at grant, start proposal and checkpoint creation. The policy is
+// independent of the revision that also fences a return to an earlier version.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Fence {
     epoch: Epoch,
     block_seq: u64,
+    policy_version: u64,
 }
 
 pub struct StartProposal {
@@ -209,7 +218,11 @@ impl Control {
         Self {
             issuer: Arc::new(()),
             issued: 0,
-            fence: Fence::default(),
+            fence: Fence {
+                epoch: Epoch::default(),
+                block_seq: 0,
+                policy_version: 1,
+            },
             stopped: false,
             world: None,
             writer: 0,
@@ -312,6 +325,20 @@ impl Control {
 
     pub fn epoch(&self) -> Epoch {
         self.fence.epoch
+    }
+
+    /// Trusted synthetic policy transition. Control starts at version 1 and
+    /// revokes all outstanding grants only when the version changes.
+    pub fn set_policy_version(&mut self, version: u64) -> Result<(), Error> {
+        self.control_read()?;
+        if version == 0 {
+            return Err(Error::Invalid);
+        }
+        if version != self.fence.policy_version {
+            self.invalidate()?;
+            self.fence.policy_version = version;
+        }
+        Ok(())
     }
 
     /// Replace the trusted virtual window and invalidate all older leases.
@@ -603,6 +630,12 @@ impl Broker {
         Some(self.ledger.entries.get(&key)?.state)
     }
 
+    pub(crate) fn pending_admission(&self, key: u64) -> bool {
+        self.tail
+            .as_ref()
+            .is_some_and(|tail| tail.next.entries.contains_key(&key))
+    }
+
     pub fn finding(&self, key: u64) -> Option<Finding> {
         self.ledger.entries.get(&key)?.finding
     }
@@ -831,6 +864,7 @@ impl Broker {
             || proposal.previous != control.confirmed
             || proposal.previous != self.ledger
             || proposal.fence.epoch.stop_generation != control.fence.epoch.stop_generation
+            || proposal.fence.policy_version != control.fence.policy_version
         {
             return Err(Error::Stale);
         }

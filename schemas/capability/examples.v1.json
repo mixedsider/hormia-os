@@ -1,0 +1,28 @@
+{
+  "valid": [
+    {"envelope":{"capability_ref":"opaque"},"body":{"volume_id":20}},
+    {"envelope":{"capability_ref":"opaque","key":11},"body":{"task_id":1,"action_id":7,"item_id":10,"generation":1,"from":20,"to":30}},
+    {"items":[{"item_id":10,"generation":1,"size_bytes":5}],"observed_at":"2024-02-29T12:00:00Z"},
+    {"items":[],"observed_at":"2024-02-29T12:00:00Z"},
+    {"action_id":7,"status":"Verified","item_id":10,"processed_bytes":5,"evidence_ref":6},
+    {"action_id":7,"status":"Prepared"}
+  ],
+  "invalid": [
+    {"envelope":{"capability_ref":"opaque"},"body":{"task_id":1,"action_id":7,"item_id":10,"generation":1,"from":20,"to":30}},
+    {"envelope":{"capability_ref":"opaque"},"body":{"key":11,"task_id":1,"action_id":7,"item_id":10,"generation":1,"from":20,"to":30}},
+    {"envelope":{"capability_ref":"opaque","key":11},"body":{"key":11,"task_id":1,"action_id":7,"item_id":10,"generation":1,"from":20,"to":30}},
+    {"envelope":{"capability_ref":"opaque","key":11},"body":{"volume_id":20}},
+    {"envelope":{"capability_ref":"opaque","authority":"opaque"},"body":{"volume_id":20}},
+    {"envelope":{"capability_ref":"opaque"},"body":{"volume_id":0}},
+    {"envelope":{"capability_ref":"opaque"},"body":{"volume_id":"20"}},
+    {"items":[{"item_id":10,"generation":1,"size_bytes":2147483649}],"observed_at":"2024-02-29T12:00:00Z"},
+    {"items":[{"item_id":10,"generation":1,"size_bytes":-1}],"observed_at":"2024-02-29T12:00:00Z"},
+    {"items":[],"observed_at":"2024-02-30T12:00:00Z"},
+    {"items":[],"observed_at":"2024-02-29T12:00:00"},
+    {"items":[],"observed_at":"2024-02-29T12:00:00+01:00"},
+    {"items":[{"item_id":10,"generation":1,"size_bytes":5},{"item_id":10,"generation":1,"size_bytes":5}],"observed_at":"2024-02-29T12:00:00Z"},
+    {"action_id":7,"status":"Verified","item_id":10,"processed_bytes":-1,"evidence_ref":6},
+    {"action_id":7,"status":"Prepared","item_id":10,"processed_bytes":5,"evidence_ref":6},
+    {"action_id":7,"status":"Prepared","processed_bytes":5}
+  ]
+}
