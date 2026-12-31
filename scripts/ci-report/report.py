@@ -150,10 +150,9 @@ def advisory(results):
     lines += ["", "미관측은 목록에 있지만 결과가 없는 시험입니다. "
               "미등록은 결과 수에 포함하되 이름은 공개하지 않습니다."]
     for status, title in (("failed", "실패"), ("ignored", "무시"), ("passed", "통과")):
-        rows = [f"| {title} | `{key[1]}` | {description} |"
+        rows = [f"- `{key[1]}` {description}"
                 for key, description in labels.items() if results.get(key) == status]
         if rows:
             lines += ["", f"<details><summary>등록 시험 {title} {len(rows)}건</summary>", "",
-                      "| 결과 | 시험 | 확인하는 동작 |", "| --- | --- | --- |",
                       *rows, "", "</details>"]
     return "\n".join(lines)

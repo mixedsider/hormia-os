@@ -35,7 +35,13 @@ class Local(unittest.TestCase):
         self.assertEqual(publish.publish(api, api.event), "created")
         self.assertEqual(publish.publish(api, api.event), "unchanged")
         self.assertEqual(len(api.writes), 1)
-        return report.read_archive(api.zip, 81, 2, SHA), api.comments[0]["body"]
+        results = report.read_archive(api.zip, 81, 2, SHA)
+        body = api.comments[0]["body"]
+        advisory = report.advisory(results)
+        self.assertLess(len(advisory.encode()), 50_000)
+        self.assertLessEqual(len(body.encode()), 60_000)
+        self.assertEqual(body.count(advisory), 1)
+        return results, body
 
     def test_actual_catalog_and_command(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -44,8 +50,8 @@ class Local(unittest.TestCase):
         self.assertEqual(len(results.keys() - catalog.keys()), 0, "Unregistered test names")
         self.assertEqual(len(catalog.keys() - results.keys()), 0, "Unobserved catalog entries")
         self.assertTrue(all(status == "passed" for status in results.values()))
-        self.assertIn("등록 시험 통과 255건", body)
-        self.assertIn("| Rust | 248 | 0 | 0 | 0 | 0 |", body)
+        self.assertIn("등록 시험 통과 273건", body)
+        self.assertIn("| Rust | 266 | 0 | 0 | 0 | 0 |", body)
         self.assertIn("| 하네스 | 7 | 0 | 0 | 0 | 0 |", body)
         print(report.advisory(results).split("<details>", 1)[0].strip())
 
@@ -67,7 +73,7 @@ class Local(unittest.TestCase):
                                    ("rust", "schedule_backoff"): "ignored",
                                    ("rust", "unknown_case"): "passed"})
         self.assertIn("| 시험 | 실패 |", body)
-        self.assertIn("| Rust | 1 | 1 | 1 | 246 | 1 |", body)
+        self.assertIn("| Rust | 1 | 1 | 1 | 264 | 1 |", body)
         for private in ("unknown_case", "private", "@"):
             self.assertNotIn(private, body)
 

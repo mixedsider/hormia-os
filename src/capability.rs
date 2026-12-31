@@ -1,0 +1,1121 @@
+//! In-memory trust decisions over synthetic identifiers and data only.
+//! No loader, external I/O, credentials, OS enforcement or real execution.
+use crate::domain::{ActionEvent, ActionState, Budget, ControlState, Error, Target};
+use crate::domain::{GoalChange, GoalEvent, GoalState, HeldClosure};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Direct,
+    Transitive,
+    Toolchain,
+    Hook,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Component {
+    pub role: Role,
+    pub publisher: u64,
+    pub repository: u64,
+    pub release: Target,
+    /// Opaque synthetic content identity, not a cryptographic digest.
+    pub content: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    Official {
+        published: bool,
+    },
+    Debian {
+        authenticated: bool,
+        scripts_reviewed: bool,
+    },
+    Community {
+        reviewed: bool,
+        adopted: bool,
+    },
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    Publisher(u64),
+    Repository(u64),
+    Release(Target),
+    Content(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Stop,
+    Cancel(u64),
+    Revoke(Block),
+    Remove,
+    Narrow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub history: Vec<(usize, Block)>,
+    pub reverse: BTreeSet<(u64, u64)>,
+    pub connected: bool,
+    pub policy_readable: bool,
+}
+
+impl Trust {
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            history: self
+                .history
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (i + 1, *b))
+                .collect(),
+            reverse: self
+                .parents
+                .iter()
+                .map(|&(child, parent)| (parent, child))
+                .collect(),
+            connected: true,
+            policy_readable: true,
+        }
+    }
+    /// Inject a replica, never roll back the independent control or purpose ledger.
+    pub fn observe(&mut self, image: Snapshot) {
+        self.replica = image;
+        self.invalidate();
+    }
+    pub fn synchronize(&mut self) {
+        self.observe(self.snapshot());
+    }
+    pub fn restart(&mut self, image: Snapshot) {
+        self.change(Change::Remove);
+        self.observe(image);
+    }
+    pub fn derive(&mut self, parent: u64, child: u64) {
+        self.parents.insert((child, parent));
+        self.replica.reverse.insert((parent, child));
+        self.invalidate();
+    }
+
+    /// Re-evaluate even after a sweep: late derivatives cannot escape a persistent deny.
+    pub fn blocked(&self) -> BTreeSet<u64> {
+        let mut blocked = BTreeSet::new();
+        for block in &self.history {
+            if let Block::Content(id) = block {
+                blocked.insert(*id);
+            }
+            for (c, _) in &self.approvals {
+                if block.matches(c) {
+                    blocked.insert(c.content);
+                }
+            }
+            for job in self.jobs.values() {
+                if *block == Block::Release(job.manifest.build)
+                    || *block == Block::Publisher(job.manifest.provider)
+                {
+                    blocked.insert(job.manifest.build.id);
+                }
+            }
+        }
+        loop {
+            let size = blocked.len();
+            for &(child, parent) in &self.parents {
+                if blocked.contains(&parent) {
+                    blocked.insert(child);
+                }
+            }
+            if size == blocked.len() {
+                return blocked;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub build: Target,
+    pub provider: u64,
+    pub name: &'static str,
+    pub version: u16,
+    pub catalog: u64,
+    pub components: Vec<Component>,
+    pub package: Vec<u8>,
+    pub expected: Vec<u64>,
+}
+
+impl Manifest {
+    fn binding(&self) -> Binding {
+        Binding {
+            route: Some(Route::Dynamic),
+            provider: self.provider,
+            name: self.name,
+            version: self.version,
+            build: self.build,
+            catalog: self.catalog,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Request,
+    Receive,
+    Seal,
+    Inspect,
+    Build,
+    Register,
+    StaticRead,
+    Invoke,
+    Child,
+    Publish,
+    Send,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delivery {
+    pub recipient: u64,
+    pub fields: u64,
+    pub until: u64,
+}
+
+impl Trust {
+    pub fn tick(&mut self, now: u64) {
+        self.now = self.now.max(now);
+        self.invalidate();
+    }
+    pub fn restrict_output(&mut self, key: u64) {
+        if let Some(j) = self.jobs.get_mut(&key) {
+            j.restricted = true;
+            j.delivery = None;
+        }
+    }
+    pub fn approve_delivery(&mut self, key: u64, grant: Option<Delivery>) -> Result<(), Error> {
+        let j = self.check(key, Phase::Published)?;
+        if j.sent.is_some() || j.state != ActionState::Started {
+            return Err(Error::Stale);
+        }
+        self.jobs.get_mut(&key).expect("checked").delivery =
+            grant.filter(|d| d.until > self.now && !j.restricted);
+        Ok(())
+    }
+    pub fn deliver(&mut self, key: u64, requested: Delivery) -> Result<(), Error> {
+        let j = self.check(key, Phase::Published)?;
+        if j.restricted
+            || j.sent.is_some()
+            || j.delivery != Some(requested)
+            || requested.recipient == 0
+            || requested.fields == 0
+            || self.now >= requested.until
+        {
+            return Err(Error::Denied);
+        }
+        let j = self.jobs.get_mut(&key).expect("checked");
+        j.sent = j.delivery.take();
+        self.record(key, Effect::Send, Phase::Published);
+        Ok(())
+    }
+    pub fn deliveries(&self) -> Vec<(u64, Delivery)> {
+        self.jobs
+            .iter()
+            .filter_map(|(&key, j)| j.sent.map(|d| (key, d)))
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Static,
+    Dynamic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub route: Option<Route>,
+    pub provider: u64,
+    pub name: &'static str,
+    pub version: u16,
+    pub build: Target,
+    pub catalog: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub sequence: u64,
+    pub key: u64,
+    pub kind: Effect,
+    pub delegation: u64,
+    pub revocations: usize,
+}
+
+impl Block {
+    fn matches(self, c: &Component) -> bool {
+        match self {
+            Self::Publisher(v) => v == c.publisher,
+            Self::Repository(v) => v == c.repository,
+            Self::Release(v) => v == c.release,
+            Self::Content(v) => v == c.content,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Prepared,
+    Requested,
+    Receiving,
+    Sealed,
+    Inspected,
+    Built,
+    Tested,
+    Available,
+    Running,
+    Child,
+    Published,
+    Quarantined,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Measurement {
+    pub key: u64,
+    pub effects: Vec<Effect>,
+    pub received: usize,
+    pub late: usize,
+    pub used: Option<Budget>,
+    pub accepted: Option<bool>,
+}
+
+// Component-wise operations for reporting and for protecting unconfirmed usage.
+// Admission itself uses checked subtraction, never a saturated total.
+fn zip_budget(a: Budget, b: Budget, op: fn(u64, u64) -> u64) -> Budget {
+    Budget {
+        evaluations: op(a.evaluations, b.evaluations),
+        observations: op(a.observations, b.observations),
+        time_ms: op(a.time_ms, b.time_ms),
+        read_bytes: op(a.read_bytes, b.read_bytes),
+        write_bytes: op(a.write_bytes, b.write_bytes),
+        tokens: op(a.tokens, b.tokens),
+        cost_units: op(a.cost_units, b.cost_units),
+        retries: op(a.retries, b.retries),
+    }
+}
+
+struct Job {
+    manifest: Manifest,
+    reservation: Budget,
+    // Append-only cumulative observations, not additive invoices.
+    settlements: Vec<Budget>,
+    metered: Budget,
+    finding: Option<Error>,
+    generation: u64,
+    state: ActionState,
+    goal: GoalState,
+    phase: Phase,
+    bytes: Vec<u8>,
+    received: usize,
+    late: usize,
+    dynamic: Option<Binding>,
+    static_input: Option<Binding>,
+    registered: Option<Binding>,
+    permit: Option<Binding>,
+    child: bool,
+    output: Option<Vec<u64>>,
+    restricted: bool,
+    delivery: Option<Delivery>,
+    sent: Option<Delivery>,
+}
+
+impl Job {
+    fn charged(&self) -> Budget {
+        self.settlements.last().copied().unwrap_or_default()
+    }
+
+    fn receipts(&self) -> Option<u64> {
+        u64::try_from(self.received.checked_add(self.late)?).ok()
+    }
+
+    fn receipts_changed(&self) -> bool {
+        self.settlements
+            .last()
+            .is_some_and(|used| self.receipts() != Some(used.read_bytes))
+    }
+
+    fn pending(&self) -> Budget {
+        if !self.settlements.is_empty() && !self.receipts_changed() {
+            return Budget::default();
+        }
+        // New quarantined bytes make the previous audit insufficient. Protect
+        // the unspent share again, including any bytes beyond the original hold.
+        let mut exposure = self.reservation;
+        exposure.read_bytes = exposure.read_bytes.max(self.receipts().unwrap_or(u64::MAX));
+        zip_budget(exposure, self.charged(), u64::saturating_sub)
+    }
+
+    fn group_exhausted(&self, used: Budget) -> bool {
+        let cap = self.reservation;
+        // A zero allowance with zero usage is inactive. The exact pinned
+        // receipt is an input contract, not a request for another byte.
+        let pinned =
+            self.received == self.manifest.package.len() && used.read_bytes == self.received as u64;
+        cap.remaining(used).is_err()
+            || [
+                (cap.cost_units, used.cost_units),
+                (cap.time_ms, used.time_ms),
+                (cap.write_bytes, used.write_bytes),
+                (cap.evaluations, used.evaluations),
+                (cap.observations, used.observations),
+                (cap.tokens, used.tokens),
+                (cap.retries, used.retries),
+            ]
+            .into_iter()
+            .any(|(limit, amount)| limit != 0 && amount == limit)
+            || (!pinned && cap.read_bytes != 0 && used.read_bytes == cap.read_bytes)
+    }
+}
+
+/// One purpose. The control side, not the candidate, supplies reviews and delegation.
+pub struct Trust {
+    mode: Mode,
+    limit: Budget,
+    configuration: Target,
+    isolation: Option<Target>,
+    approvals: Vec<(Component, Proof)>,
+    history: Vec<Block>,
+    parents: BTreeSet<(u64, u64)>,
+    replica: Snapshot,
+    grant: Option<(Manifest, bool, u64)>,
+    effects: Vec<Entry>,
+    jobs: BTreeMap<u64, Job>,
+    control: ControlState,
+    generation: u64,
+    sequence: u64,
+    now: u64,
+    fixed: Option<Binding>,
+}
+
+impl Trust {
+    pub fn new(mode: Mode, limit: Budget, configuration: Target) -> Self {
+        Self {
+            mode,
+            limit,
+            configuration,
+            isolation: None,
+            approvals: vec![],
+            history: vec![],
+            grant: None,
+            effects: vec![],
+            jobs: BTreeMap::new(),
+            control: ControlState::Running,
+            generation: 0,
+            sequence: 0,
+            now: 0,
+            fixed: None,
+            parents: BTreeSet::new(),
+            replica: Snapshot {
+                history: vec![],
+                reverse: BTreeSet::new(),
+                connected: true,
+                policy_readable: true,
+            },
+        }
+    }
+    pub fn isolation(&mut self, proof: Option<Target>) {
+        self.isolation = proof;
+        if proof != Some(self.configuration) {
+            self.invalidate();
+        }
+    }
+    pub fn review(&mut self, component: Component, proof: Proof) {
+        self.approvals.retain(|(c, _)| *c != component);
+        self.approvals.push((component, proof));
+        self.invalidate();
+    }
+    pub fn delegate(&mut self, m: Manifest, approved: bool, until: u64) {
+        self.generation += 1;
+        self.grant = Some((m, approved, until));
+        self.invalidate();
+    }
+    pub fn revoke(&mut self, block: Block) {
+        self.change(Change::Revoke(block));
+    }
+    pub fn state(&self, key: u64) -> Option<ActionState> {
+        self.jobs.get(&key).map(|j| j.state)
+    }
+    pub fn late(&self, key: u64) -> usize {
+        self.jobs.get(&key).map_or(0, |j| j.late)
+    }
+    /// The exclusive borrow orders control changes against individual effect starts.
+    /// No waiting for data, a child or an approval inside a start.
+    pub fn change(&mut self, change: Change) -> u64 {
+        self.sequence += 1;
+        match change {
+            Change::Stop => self.control = ControlState::Stopped,
+            Change::Cancel(key) => self.quarantine(key),
+            Change::Revoke(block) => {
+                self.history.push(block);
+                self.replica.history.push((self.history.len(), block));
+            }
+            Change::Remove | Change::Narrow => {
+                self.generation += 1;
+                self.grant = None;
+            }
+        }
+        self.invalidate();
+        self.sequence
+    }
+
+    fn invalidate(&mut self) {
+        let keys: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| {
+                j.generation != self.generation
+                    || self.eligible(&j.manifest).is_err()
+                    || j.dynamic
+                        .into_iter()
+                        .chain(j.static_input)
+                        .chain(j.permit)
+                        .any(|b| !self.trusted_binding(b))
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        for key in keys {
+            self.quarantine(key);
+        }
+    }
+    pub fn effects(&self) -> &[Entry] {
+        &self.effects
+    }
+    /// Monotone cumulative reading for the parent and all of its children.
+    pub fn meter_group(&mut self, key: u64, used: Budget) -> Result<(), Error> {
+        let j = self.jobs.get_mut(&key).ok_or(Error::Invalid)?;
+        if j.state != ActionState::Started {
+            return Err(Error::Stale);
+        }
+        if used.remaining(j.metered).is_err() {
+            self.quarantine(key);
+            return Err(Error::Unknown);
+        }
+        j.metered = used;
+        if j.group_exhausted(used) {
+            self.quarantine(key);
+            return Err(Error::Budget);
+        }
+        Ok(())
+    }
+    /// Re-register a previously verified exact version under a fresh key. No execution
+    /// permission, control history or accounting is taken from that old job.
+    pub fn rollback(&mut self, prior: u64, key: u64, reservation: Budget) -> Result<(), Error> {
+        let old = self.jobs.get(&prior).ok_or(Error::Invalid)?;
+        let binding = old.registered.ok_or(Error::Denied)?;
+        if old.state != ActionState::Verified
+            || !self.trusted_binding(binding)
+            || self.eligible(&old.manifest).is_err()
+        {
+            self.change(Change::Stop);
+            return Err(Error::Denied);
+        }
+        let manifest = old.manifest.clone();
+        self.prepare(key, &manifest, reservation)?;
+        self.jobs.get_mut(&key).expect("prepared").phase = Phase::Tested;
+        if let Err(e) = self.register(key, binding) {
+            self.quarantine(key);
+            return Err(e);
+        }
+        Ok(())
+    }
+    /// Saturate only the overflowing fields of this view. Each job retains its
+    /// own exact cumulative charge even if the aggregate cannot fit in a Budget.
+    pub fn totals(&self) -> (Budget, Budget) {
+        self.jobs
+            .values()
+            .fold((Budget::default(), Budget::default()), |(used, held), j| {
+                (
+                    zip_budget(used, j.charged(), u64::saturating_add),
+                    zip_budget(held, j.pending(), u64::saturating_add),
+                )
+            })
+    }
+
+    fn remaining_budget(&self) -> Result<Budget, Error> {
+        self.jobs.values().try_fold(self.limit, |remaining, job| {
+            // A meter alone cannot release a hold, but its overrun cannot be
+            // spent by a new job while independent evidence is outstanding.
+            let charged = job.charged();
+            let unconfirmed = zip_budget(job.metered, charged, u64::saturating_sub);
+            let protected = zip_budget(job.pending(), unconfirmed, u64::max);
+            remaining.remaining(charged)?.remaining(protected)
+        })
+    }
+
+    /// Independent boundary trace plus supplier acknowledgement and metered usage.
+    /// Incomplete evidence never refunds a reservation or erases a request.
+    pub fn reconcile(&mut self, w: Measurement) -> Result<(), Error> {
+        let j = self.jobs.get_mut(&w.key).ok_or(Error::Invalid)?;
+        let complete = j.phase == Phase::Published
+            && j.state == ActionState::Started
+            && j.output.as_ref() == Some(&j.manifest.expected);
+        if complete {
+            j.state = j
+                .state
+                .apply(ActionEvent::ReconciliationRequired)
+                .ok_or(Error::Stale)?;
+            j.delivery = None;
+        }
+        let follow_up = j.state == ActionState::Review
+            && j.finding == Some(Error::Partial)
+            && j.receipts_changed();
+        if j.state != ActionState::Checking && !follow_up {
+            return Err(Error::Stale);
+        }
+        let actual = self
+            .effects
+            .iter()
+            .filter(|e| e.key == w.key)
+            .map(|e| e.kind);
+        let not_run = w.effects.is_empty() && w.accepted == Some(false);
+        let measured = w.used.filter(|used| {
+            actual.eq(w.effects.iter().copied())
+                && (not_run || !w.effects.is_empty() && w.accepted == Some(true))
+                && w.received == j.received
+                && w.late == j.late
+                && j.receipts() == Some(used.read_bytes)
+                && used.remaining(j.metered).is_ok()
+                && used.remaining(j.charged()).is_ok()
+        });
+        // Updating the accounting witness is not a new action or a human
+        // adjustment. Stay in Review and retain the original partial finding.
+        if follow_up {
+            j.settlements.push(measured.ok_or(Error::Unknown)?);
+            return Err(Error::Partial);
+        }
+        let (event, finding) = if let Some(used) = measured {
+            // A quota violation is itself evidence, not a missing measurement.
+            let within_limit = j.reservation.remaining(used).is_ok();
+            j.settlements.push(used);
+            if within_limit && (complete || not_run) {
+                let event = if not_run {
+                    ActionEvent::NonExecutionProven
+                } else {
+                    ActionEvent::VerificationProven
+                };
+                j.state = j.state.apply(event).expect("checking");
+                j.bytes.clear();
+                return Ok(());
+            }
+            (ActionEvent::PartialEffect, Error::Partial)
+        } else {
+            (ActionEvent::UnknownEffect, Error::Unknown)
+        };
+        j.state = j.state.apply(event).expect("checking");
+        j.finding = Some(finding);
+        self.quarantine(w.key);
+        Err(finding)
+    }
+    fn eligible(&self, m: &Manifest) -> Result<(), Error> {
+        if let Some(e) = self.control.blocker() {
+            return Err(e);
+        }
+        if self.replica != self.snapshot() {
+            return Err(Error::Unavailable);
+        }
+        let blocked = self.blocked();
+        if !self.trusted_binding(m.binding()) {
+            return Err(Error::Denied);
+        }
+        let (allowed, approved, until) = self.grant.as_ref().ok_or(Error::Denied)?;
+        self.mode.allows(
+            Level::Internal,
+            m == allowed && self.now < *until,
+            *approved,
+        )?;
+        if self.isolation != Some(self.configuration)
+            || self.configuration.id == 0
+            || self.configuration.generation == 0
+        {
+            return Err(Error::Unavailable);
+        }
+        if m.build.id == 0
+            || m.build.generation == 0
+            || m.components.is_empty() != m.package.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        for c in &m.components {
+            let accepted = self.approvals.iter().any(|(p, proof)| {
+                p == c
+                    && matches!(
+                        proof,
+                        Proof::Official { published: true }
+                            | Proof::Debian {
+                                authenticated: true,
+                                scripts_reviewed: true
+                            }
+                            | Proof::Community {
+                                reviewed: true,
+                                adopted: true
+                            }
+                    )
+            });
+            if !accepted
+                || blocked.contains(&c.content)
+                || [
+                    c.publisher,
+                    c.repository,
+                    c.release.id,
+                    c.release.generation,
+                    c.content,
+                ]
+                .contains(&0)
+                || self.history.iter().any(|b| b.matches(c))
+            {
+                return Err(Error::Denied);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare(&mut self, key: u64, m: &Manifest, reservation: Budget) -> Result<(), Error> {
+        if let Some(job) = self.jobs.get(&key) {
+            return Err(if job.manifest == *m {
+                Error::Stale
+            } else {
+                Error::KeyConflict
+            });
+        }
+        self.eligible(m)?;
+        self.remaining_budget()?.remaining(reservation)?;
+        if self.jobs.values().any(|j| {
+            j.manifest.build == m.build
+                && !matches!(j.state, ActionState::Verified | ActionState::Cancelled)
+        }) {
+            return Err(Error::Unavailable);
+        }
+        if key == 0
+            || reservation.cost_units == 0
+            || reservation.read_bytes < m.package.len() as u64
+        {
+            return Err(Error::Budget);
+        }
+        for c in &m.components {
+            self.derive(c.content, m.build.id);
+        }
+        self.jobs.insert(
+            key,
+            Job {
+                manifest: m.clone(),
+                reservation,
+                generation: self.generation,
+                state: ActionState::Prepared,
+                goal: GoalState::Active,
+                phase: Phase::Prepared,
+                bytes: vec![],
+                received: 0,
+                late: 0,
+                dynamic: None,
+                static_input: None,
+                permit: None,
+                child: false,
+                output: None,
+                settlements: vec![],
+                finding: None,
+                metered: Budget::default(),
+                registered: None,
+                restricted: false,
+                delivery: None,
+                sent: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn check(&self, key: u64, phase: Phase) -> Result<&Job, Error> {
+        let job = self.jobs.get(&key).ok_or(Error::Denied)?;
+        if job.generation != self.generation || job.phase != phase {
+            return Err(Error::Stale);
+        }
+        self.eligible(&job.manifest)?;
+        Ok(job)
+    }
+
+    fn record(&mut self, key: u64, kind: Effect, phase: Phase) {
+        let job = self.jobs.get_mut(&key).expect("checked job");
+        if job.state == ActionState::Prepared {
+            job.state = job
+                .state
+                .apply(ActionEvent::FinalCheckPassed)
+                .expect("prepared");
+        }
+        // A permit is for this boundary only, even if the next effect is a build.
+        job.permit = None;
+        job.phase = phase;
+        self.sequence += 1;
+        self.effects.push(Entry {
+            sequence: self.sequence,
+            key,
+            kind,
+            delegation: self.generation,
+            revocations: self.history.len(),
+        });
+    }
+
+    /// Optional boundary between recording Started and actual issue. A control
+    /// event here wins over the later request, which must still pass check().
+    pub fn checkpoint(&mut self, key: u64) -> Result<(), Error> {
+        let state = self.check(key, Phase::Prepared)?.state;
+        let next = state
+            .apply(ActionEvent::FinalCheckPassed)
+            .ok_or(Error::Stale)?;
+        self.jobs.get_mut(&key).expect("checked").state = next;
+        Ok(())
+    }
+    pub fn request(&mut self, key: u64) -> Result<(), Error> {
+        if self
+            .check(key, Phase::Prepared)?
+            .manifest
+            .components
+            .is_empty()
+        {
+            return Err(Error::Denied);
+        }
+        self.record(key, Effect::Request, Phase::Requested);
+        Ok(())
+    }
+    pub fn phase(&self, key: u64) -> Option<Phase> {
+        self.jobs.get(&key).map(|j| j.phase)
+    }
+    pub fn goal(&self, key: u64) -> Option<GoalState> {
+        self.jobs.get(&key).map(|j| j.goal)
+    }
+    /// Only a new independent report covering the entire failure set proves no need.
+    pub fn resolve(&mut self, key: u64, observation: Option<&[u64]>) -> Result<GoalChange, Error> {
+        let j = self.jobs.get(&key).ok_or(Error::Invalid)?;
+        if self.control != ControlState::Running
+            || self.replica != self.snapshot()
+            || observation != Some(j.manifest.expected.as_slice())
+            || j.finding.is_some()
+            || !matches!(j.state, ActionState::Prepared | ActionState::Cancelled)
+        {
+            return Err(Error::Denied);
+        }
+        let event = if j.goal == GoalState::Held {
+            GoalEvent::CloseHeld(HeldClosure::IndependentNaturalResolution)
+        } else {
+            GoalEvent::ResolvedWithoutChange
+        };
+        let transition = j.goal.apply(event).ok_or(Error::Stale)?;
+        self.jobs.get_mut(&key).expect("checked").goal = GoalState::Dropped;
+        self.quarantine(key);
+        Ok(transition)
+    }
+
+    /// Human adjustment only. Closing an action does not itself close the goal.
+    pub fn abandon(&mut self, key: u64, close_goal: bool) -> Result<(), Error> {
+        let j = self.jobs.get_mut(&key).ok_or(Error::Invalid)?;
+        if j.finding != Some(Error::Partial) || j.receipts_changed() || j.goal != GoalState::Held {
+            return Err(Error::Denied);
+        }
+        if j.state == ActionState::Review {
+            j.state = j
+                .state
+                .apply(ActionEvent::ReconciledHumanAbandonment)
+                .ok_or(Error::Invalid)?;
+        }
+        if close_goal {
+            let GoalChange::AtomicViaActive { end, .. } = j
+                .goal
+                .apply(GoalEvent::CloseHeld(HeldClosure::SeparateHumanAbandonment))
+                .ok_or(Error::Stale)?
+            else {
+                return Err(Error::Invalid);
+            };
+            j.goal = end;
+        }
+        Ok(())
+    }
+    pub fn received(&self, key: u64) -> usize {
+        self.jobs.get(&key).map_or(0, |j| j.received)
+    }
+    fn quarantine(&mut self, key: u64) {
+        if let Some(job) = self.jobs.get_mut(&key) {
+            job.phase = Phase::Quarantined;
+            if let Some(GoalChange::Direct(next)) = job.goal.apply(GoalEvent::Blocked) {
+                job.goal = next;
+            }
+            job.dynamic = None;
+            job.permit = None;
+            job.delivery = None;
+            job.child = false;
+            if job.state == ActionState::Prepared {
+                job.reservation = Budget::default();
+            }
+            job.state = job
+                .state
+                .apply(ActionEvent::CancelledBeforeStart)
+                .or_else(|| job.state.apply(ActionEvent::ReconciliationRequired))
+                .unwrap_or(job.state);
+        }
+    }
+    pub fn open(&mut self, key: u64) -> Result<(), Error> {
+        self.check(key, Phase::Requested)?;
+        self.record(key, Effect::Receive, Phase::Receiving);
+        Ok(())
+    }
+    pub fn arrive(&mut self, key: u64, data: &[u8]) -> Result<(), Error> {
+        if self.phase(key) == Some(Phase::Quarantined)
+            && self
+                .effects
+                .iter()
+                .any(|e| e.key == key && e.kind == Effect::Request)
+        {
+            let j = self.jobs.get_mut(&key).expect("quarantined");
+            j.late = j.late.saturating_add(data.len());
+            return Err(Error::Denied);
+        }
+        let j = self.check(key, Phase::Receiving)?;
+        if data.len() > j.manifest.package.len() - j.bytes.len() {
+            self.quarantine(key);
+            return Err(Error::Budget);
+        }
+        let job = self.jobs.get_mut(&key).expect("checked");
+        job.bytes.extend_from_slice(data);
+        job.received = job.bytes.len();
+        Ok(())
+    }
+    pub fn seal(&mut self, key: u64) -> Result<(), Error> {
+        let j = self.check(key, Phase::Receiving)?;
+        if j.bytes != j.manifest.package {
+            self.quarantine(key);
+            return Err(Error::Invalid);
+        }
+        self.record(key, Effect::Seal, Phase::Sealed);
+        Ok(())
+    }
+    pub fn inspect(&mut self, key: u64, inventory: &[Component]) -> Result<(), Error> {
+        let matches = self.check(key, Phase::Sealed)?.manifest.components == inventory;
+        self.record(key, Effect::Inspect, Phase::Inspected);
+        if !matches {
+            self.quarantine(key);
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    pub fn build(&mut self, key: u64, artifact: Target) -> Result<(), Error> {
+        let m = &self.jobs.get(&key).ok_or(Error::Denied)?.manifest;
+        let phase = if m.components.is_empty() {
+            Phase::Prepared
+        } else {
+            Phase::Inspected
+        };
+        if self.check(key, phase)?.manifest.build != artifact {
+            self.quarantine(key);
+            return Err(Error::Stale);
+        }
+        self.record(key, Effect::Build, Phase::Built);
+        Ok(())
+    }
+}
+
+impl Trust {
+    /// Independent observation of the sealed build, never a tool's success flag.
+    pub fn verify(
+        &mut self,
+        key: u64,
+        build: Target,
+        observed: Option<&[u64]>,
+    ) -> Result<(), Error> {
+        let m = &self.check(key, Phase::Built)?.manifest;
+        if build != m.build || observed != Some(m.expected.as_slice()) {
+            self.quarantine(key);
+            return Err(Error::Invalid);
+        }
+        self.jobs.get_mut(&key).expect("checked").phase = Phase::Tested;
+        Ok(())
+    }
+
+    pub fn register(&mut self, key: u64, b: Binding) -> Result<(), Error> {
+        let m = &self.check(key, Phase::Tested)?.manifest;
+        if b != m.binding()
+            || self.jobs.values().any(|j| {
+                j.dynamic
+                    .is_some_and(|v| v.name == b.name && v.provider == b.provider)
+            })
+        {
+            return Err(Error::Denied);
+        }
+        let j = self.jobs.get_mut(&key).expect("checked");
+        j.dynamic = Some(b);
+        j.registered = Some(b);
+        self.record(key, Effect::Register, Phase::Available);
+        Ok(())
+    }
+
+    fn trusted_binding(&self, b: Binding) -> bool {
+        self.replica == self.snapshot()
+            && self.control == ControlState::Running
+            && b.catalog != 0
+            && b.provider != 0
+            && b.version != 0
+            && !b.name.is_empty()
+            && !self.history.contains(&Block::Publisher(b.provider))
+            && !self.blocked().contains(&b.build.id)
+            && !self.history.contains(&Block::Release(b.build))
+    }
+
+    /// Owner setup only. Reuse the existing static catalog's reviewed read adapter.
+    pub fn install_static(
+        &mut self,
+        b: Binding,
+        row: crate::interface::Registration,
+    ) -> Result<(), Error> {
+        use crate::interface::{Access, Audience, Catalog};
+        let audience = Audience {
+            subject: b.provider,
+            cycle: 1,
+            purpose: 1,
+            source: 1,
+            destination: 2,
+            policy: 1,
+            model: 1,
+            access: Access {
+                list_detail: true,
+                list_read: true,
+                move_detail: false,
+                move_write: false,
+            },
+        };
+        if self.fixed.is_some()
+            || !self.trusted_binding(b)
+            || b.route != Some(Route::Static)
+            || b.build.id != u64::from(row.build)
+            || b.build.generation != u64::from(row.adapter)
+            || b.version != row.version
+            || Catalog::assemble(b.catalog, &[row])
+                .lookup(audience, b.name)
+                .is_none()
+        {
+            return Err(Error::Denied);
+        }
+        self.fixed = Some(b);
+        Ok(())
+    }
+
+    pub fn static_binding(&self) -> Option<Binding> {
+        self.fixed.filter(|b| self.trusted_binding(*b))
+    }
+
+    fn resolve_binding(&self, key: u64, b: Binding) -> Result<&Job, Error> {
+        let route = b.route.ok_or(Error::Invalid)?;
+        let phase = match (route, self.phase(key)) {
+            (Route::Static, Some(Phase::Prepared)) => Phase::Prepared,
+            _ => Phase::Available,
+        };
+        let j = self.check(key, phase)?;
+        let found = match route {
+            Route::Static => self.static_binding(),
+            Route::Dynamic => j.dynamic,
+        };
+        if found != Some(b) || !self.trusted_binding(b) {
+            return Err(Error::Denied);
+        }
+        Ok(j)
+    }
+
+    pub fn authorize(&mut self, key: u64, b: Binding, child: bool) -> Result<(), Error> {
+        if self.resolve_binding(key, b)?.permit.is_some() {
+            return Err(Error::Denied);
+        }
+        let j = self.jobs.get_mut(&key).expect("checked");
+        j.permit = Some(b);
+        j.child = child && b.route == Some(Route::Dynamic);
+        Ok(())
+    }
+
+    pub fn invoke(&mut self, key: u64, b: Binding) -> Result<(), Error> {
+        let j = self.resolve_binding(key, b)?;
+        if j.permit != Some(b) {
+            return Err(Error::Denied);
+        }
+        match b.route.ok_or(Error::Invalid)? {
+            Route::Static => {
+                let phase = j.phase;
+                self.jobs.get_mut(&key).expect("checked").static_input = Some(b);
+                self.record(key, Effect::StaticRead, phase);
+            }
+            Route::Dynamic => self.record(key, Effect::Invoke, Phase::Running),
+        }
+        Ok(())
+    }
+
+    pub fn publish(&mut self, key: u64, observed: &[u64]) -> Result<(), Error> {
+        let allowed = if self.phase(key) == Some(Phase::Child) {
+            Phase::Child
+        } else {
+            Phase::Running
+        };
+        if self.check(key, allowed)?.manifest.expected != observed {
+            self.quarantine(key);
+            return Err(Error::Invalid);
+        }
+        let j = self.jobs.get_mut(&key).expect("checked");
+        j.output = Some(observed.to_vec());
+        j.child = false;
+        self.record(key, Effect::Publish, Phase::Published);
+        Ok(())
+    }
+
+    pub fn report(&self, key: u64) -> Option<&[u64]> {
+        self.check(key, Phase::Published).ok()?.output.as_deref()
+    }
+    pub fn rights(&self, key: u64) -> usize {
+        self.jobs.get(&key).map_or(0, |j| {
+            usize::from(j.permit.is_some())
+                + usize::from(j.child)
+                + usize::from(j.delivery.is_some_and(|d| d.until > self.now))
+        })
+    }
+    pub fn child(&mut self, key: u64) -> Result<(), Error> {
+        if !self.check(key, Phase::Running)?.child {
+            return Err(Error::Denied);
+        }
+        self.jobs.get_mut(&key).expect("checked").child = false;
+        self.record(key, Effect::Child, Phase::Child);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Conservative,
+    Balanced,
+    Autonomous,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Read,
+    Internal,
+    Composed,
+    App,
+    SystemTrial,
+    Install,
+    CoreTrial,
+    ApplyCore,
+    ChangeControl,
+}
+
+impl Mode {
+    pub fn allows(self, level: Level, delegated: bool, approved: bool) -> Result<(), Error> {
+        use Level::*;
+        use Mode::*;
+        let allowed = match (self, level) {
+            (_, ApplyCore | ChangeControl) | (Conservative, Install | CoreTrial) => false,
+            (_, Read)
+            | (Autonomous, Internal | Composed | App | SystemTrial | CoreTrial)
+            | (Balanced, Internal | Composed) => true,
+            _ => approved,
+        };
+        (delegated && allowed).then_some(()).ok_or(Error::Denied)
+    }
+}
