@@ -136,6 +136,7 @@ class ReviewTests(ReviewCase):
                 code, result, connection = self.invoke(assembly(), reply)
                 self.assertEqual((code, result["status"], result["findings"]), (1, "FINDINGS", [finding()]))
                 connection.request.assert_called_once()
+
         for i, content in enumerate((
             "설명\n" + fenced, fenced + "\n설명", fenced + "\n" + fenced,
             f"```json\n{valid}\n{valid}\n```", fenced[:-3],
@@ -149,6 +150,22 @@ class ReviewTests(ReviewCase):
         message["content"] = fenced
         reply["choices"][0]["finish_reason"] = "length"
         self.rejected(reply)
+
+    def test_utf8_model_limit_includes_fence_before_unwrapping(self):
+        reply = completion([], summary="한글🙂")
+        msg = reply["choices"][0]["message"]
+        opening = "```json\n"
+        fenced = opening + msg["content"] + "\n```"
+        for size in (65535, 65536, 65537):
+            with self.subTest(size=size):
+                # The inner JSON is valid; the outer JSON escapes Korean and emoji.
+                pad = " " * (size - len(fenced.encode("utf-8")))
+                msg["content"] = fenced.replace(opening, opening + pad, 1)
+                self.assertEqual(len(msg["content"].encode("utf-8")), size)
+                status, result, connection = self.invoke(assembly(), reply)
+                expected = (0, "NO_FINDINGS") if size <= 65536 else (4, "MODEL_CONTENT_TOO_LARGE")
+                self.assertEqual((status, result["code"]), expected)
+                connection.request.assert_called_once()
 
     def test_exact_fence_keeps_schema_right_sha_and_private_checks(self):
         for i, payload in enumerate((

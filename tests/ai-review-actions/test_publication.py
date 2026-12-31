@@ -8,6 +8,24 @@ CRASH_REMEDY = "예외로 작업이 중단될 수 있습니다. 실패 경로를
 
 
 class Publication(Pipeline):
+    def test_success_diagnostics_are_logged_not_published(self):
+        self.assertEqual(self.through(), 0)
+        self.assertEqual(len(self.models), 1)
+        self.assertIn("::notice::AI_REVIEW response ", self.logs[3])
+        self.assertIn("finish=STOP", self.logs[3])
+        self.assertIn("reviewed_files=1", self.logs[3])
+        self.assertNotIn("reviewed_files=", self.gh.comments[0]["body"])
+        self.assertNotIn("diagnostics", publisher.local(self.env, "result").read_text())
+
+    def test_zero_content_diagnostic_cannot_accompany_success(self):
+        def forge(result):
+            return {**result, "diagnostics": {**result.get("diagnostics", {}), "content_bytes": 0}}
+
+        self.reply = forge
+        self.assertEqual(self.through(), 1)
+        self.assertNotIn("::notice::", self.logs[-1])
+        self.assertEqual(self.gh.comments, [])
+
     def test_only_trusted_fixed_output_can_be_published(self):
         for mutation in ({"reviewed_sha": BASE}, {"comment": CANARY}, {"status": "PARTIAL"},
                          {"code": "ERROR"}, {"coverage": {"complete": False}},
@@ -132,6 +150,8 @@ class Publication(Pipeline):
         self.assertNotEqual(self.through(), 0)
         self.assertEqual(len(self.models), 1)
         self.assertEqual(self.gh.comments, [])
+        self.assertIn("::error::INVALID_SCHEMA\n", self.logs[-1])
+        self.assertIn("::notice::AI_REVIEW response ", self.logs[-1])
 
     def test_engine_cannot_repeat_with_same_receipt(self):
         self.assertEqual(self.through("engine"), 0)

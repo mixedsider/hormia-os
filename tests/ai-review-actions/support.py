@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "scripts/ai-review-actions"))
 sys.path.insert(0, str(ROOT / "scripts/ai-review"))
 import publisher
 import review
+from openrouter import _read_response
 
 REPO = "mixedsider/hormia-os"
 RID = 1514833805
@@ -220,14 +221,17 @@ class Pipeline(unittest.TestCase):
         self.network = network.start()
         self.addCleanup(self.network.assert_not_called)
 
-    def model(self, config, body):
+    def model(self, config, body, metrics):
         self.models.append(json.loads(body))
         answer = {"reviewed_sha": HEAD, "findings": self.findings}
         if self.summary is not None:
             answer["summary"] = self.summary
-        return json.dumps({"choices": [{"finish_reason": "stop",
-                                       "message": {"role": "assistant",
-                                                   "content": json.dumps(answer, ensure_ascii=False)}}]}).encode()
+        raw = json.dumps({"choices": [{"finish_reason": "stop", "message": {
+            "role": "assistant", "content": json.dumps(answer, ensure_ascii=False),
+        }}]}).encode()
+        headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
+        response = Mock(status=200, getheader=Mock(side_effect=headers.get), read=Mock(return_value=raw))
+        return _read_response(response, metrics)
 
     def child(self, cmd, *, input, env, timeout, **options):
         self.engines.append((cmd, json.loads(input), env, timeout, options))

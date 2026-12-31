@@ -42,6 +42,13 @@ def run(argv, env, stdin):
     if diagnostic:
         argv = argv[1:]
     head = total = None
+    metrics = {}
+
+    def with_diagnostics(exit_code, result):
+        if diagnostic and metrics:
+            result = {**result, "diagnostics": metrics}
+        return exit_code, result
+
     try:
         head, base, source = arguments(argv)
         config = settings(env)
@@ -51,7 +58,8 @@ def run(argv, env, stdin):
             return render("NO_REVIEWABLE_FILES", head, total)
 
         body = request_body(config, head, snapshot)
-        content = model_content(post(config, body))
+        metrics["reviewed_files"] = len(snapshot.files)
+        content = model_content(post(config, body, metrics), metrics)
         try:
             findings = validate_findings(unwrap_model_content(content), head, snapshot.right, config.limit)
         except ReviewError:
@@ -64,15 +72,15 @@ def run(argv, env, stdin):
             code = "P2_ONLY"
         else:
             code = "FINDINGS"
-        return render(code, head, total, len(snapshot.files), findings)
+        return with_diagnostics(*render(code, head, total, len(snapshot.files), findings))
     except ReviewError as error:
         if diagnostic and error.receipt is not None:
-            return 4, error.receipt
+            return with_diagnostics(4, error.receipt)
         return render(error.code, head, total)
     except Exception:
         # Exceptions can contain request headers, local paths or remote bodies.
         if diagnostic:
-            return 4, {"code": "INTERNAL_ERROR"}
+            return with_diagnostics(4, {"code": "INTERNAL_ERROR"})
         return render("INTERNAL_ERROR", head, total)
 
 

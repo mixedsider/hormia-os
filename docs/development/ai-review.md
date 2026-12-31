@@ -91,12 +91,17 @@
 허용 목록의 고정 진단만 표시한다. 알 수 없는 자식 결과는 `PROCESS_ERROR`로 표시한다.
 `INVALID_ARGUMENTS`/`INVALID_INPUT`/`INVALID_CONFIG`는 인자·입력·설정, `TRANSPORT_ERROR`/`TIMEOUT`은
 전송·시간 초과, `HTTP_ERROR`는 비정상 HTTP 상태, `INVALID_RESPONSE`/`INVALID_SCHEMA`는
-응답 형식·모델 결과 검증, `RESPONSE_TOO_LARGE`는 응답 한도 초과를 뜻한다.
+응답 형식·모델 결과 검증이다. `HTTP_RESPONSE_TOO_LARGE`는 HTTP 본문 256 KiB,
+`MODEL_CONTENT_TOO_LARGE`는 추출한 모델 내용 UTF-8 64 KiB 한도 초과를 뜻한다.
+`INVALID_RESPONSE:FINISH_LENGTH`는 모델이 길이 때문에 종료했음을 뜻하며 두 바이트 한도와 별개다.
 `INTERNAL_ERROR`는 엔진 내부 실패, `PROCESS_ERROR`는 실행기·자식 결과 계약 실패다.
 `HTTP_ERROR`에 붙을 수 있는 숫자는 `400`, `401`, `402`, `403`, `408`, `429`, `502`, `503`뿐이다.
 [OpenRouter 오류 계약](https://openrouter.ai/docs/api_reference/errors-and-debugging)에 따라
 HTTP 200이어도 최상위 또는 단일 응답 항목에서 확인된 공급자 오류는 `PROVIDER_ERROR`로 실패한다.
-응답 본문, 내장 오류 코드·메타데이터, 자식 프로세스 출력과 예외 원문은 기록하지 않는다.
+성공과 실패의 `AI_REVIEW response` notice에는 [검증 가능한 진단](ai-review-engine.md#게시-단계-전용-진단)만 기록한다.
+HTTP 본문의 실측·선언·관측 하한을 구분하며, 관측하지 못한 값은 채우지 않는다. 알 수 없는 키나
+위조된 수치는 게시를 중단시키며, 원본 본문, 자유문구, 내장 오류 코드와 예외 원문은 기록하지 않는다.
+진단은 PR 댓글에 게시하지 않는다.
 어떤 진단도 실패를 성공으로 바꾸거나 게시·재시도·새 예약을 허용하지 않는다. 새 게시기는
 기본 브랜치에 반영되기 전에는 실제 실행에서 확인할 수 없다.
 
@@ -104,8 +109,8 @@ HTTP 200이어도 최상위 또는 단일 응답 항목에서 확인된 공급�
 비어 있으면 엔진 기본 모델을 쓴다. `AI_REVIEW_EFFORT` 기본값은 `medium`,
 `AI_REVIEW_MAX_FINDINGS`는 1~5로 기본값은 5다. `OPENROUTER_API_KEY`는 비밀로 관리한다.
 정확한 `meta/muse-ember-1.1`에만 `max_tokens=8192`, 입력 1.25·출력 5 USD/백만 토큰을
-적용한다. 다른 모델·variant, 건당 요청 단가 제한(0.01 USD), 요청·응답 바이트 한도는
-[엔진 계약](ai-review-engine.md#설정과-한-번의-요청)의 기존 제한을 유지한다.
+적용한다. [다른 모델·variant와 요청 계약](ai-review-engine.md#설정과-한-번의-요청)의
+건당 요청 단가 제한(0.01 USD)과 요청 192 KiB 한도는 유지한다.
 
 **활성화 전 운영자 확인 (모두 필수):**
 

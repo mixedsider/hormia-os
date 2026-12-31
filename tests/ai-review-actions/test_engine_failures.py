@@ -16,7 +16,7 @@ def diagnostic(label):
 
 
 class EngineFailure(Pipeline):
-    def failure(self, receipt, label, *, child_exit=4):
+    def failure(self, receipt, label, *, child_exit=4, notice=""):
         self.assertEqual(self.through("prepare"), 0)
         result_path = publisher.local(self.env, "result")
         calls = []
@@ -37,7 +37,7 @@ class EngineFailure(Pipeline):
         self.assertEqual(self.gh.comments, [])
         self.assertEqual(result_path.read_bytes(), b"")
         self.assertEqual(len(calls), 1)
-        self.assertEqual(outcome, (1, diagnostic(label)))
+        self.assertEqual(outcome, (1, notice + diagnostic(label)))
 
     def test_fixed_receipts_timeout_and_process_errors(self):
         for code in ("INVALID_INPUT", "INVALID_CONFIG", "TRANSPORT_ERROR", "TIMEOUT",
@@ -76,6 +76,39 @@ class EngineFailure(Pipeline):
         ):
             with self.subTest():
                 self.case(receipt, "PROCESS_ERROR")
+
+    def test_valid_failure_metrics_are_annotated_without_publication_or_retry(self):
+        for code, field, value in (("HTTP_RESPONSE_TOO_LARGE", "http_declared_bytes", 262145),
+                                   ("HTTP_RESPONSE_TOO_LARGE", "http_observed_min_bytes", 262145)):
+            self.case({"code": code, "diagnostics": {field: value, "reviewed_files": 1}}, code,
+                      notice=f"::notice::AI_REVIEW response {field}={value} reviewed_files=1\n")
+        self.case({"code": "MODEL_CONTENT_TOO_LARGE", "diagnostics": {
+            "http_body_bytes": 70000, "content_bytes": 65537, "finish": "STOP", "reviewed_files": 1,
+        }}, "MODEL_CONTENT_TOO_LARGE", notice="::notice::AI_REVIEW response "
+                    "content_bytes=65537 finish=STOP http_body_bytes=70000 reviewed_files=1\n")
+
+    def test_forged_failure_metrics_cannot_write_annotations(self):
+        base = {"http_body_bytes": 160, "content_bytes": 20, "finish": "STOP", "reviewed_files": 1}
+        for metrics in (False, [], {}, {**base, "input_tokens": True}, {**base, "input_tokens": -1},
+                        {**base, "input_tokens": 1000001}, {**base, "receive_ms": 45001},
+                        {**base, "reviewed_files": 2}, {**base, "content_bytes": 161},
+                        {**base, "content_leading_ws_bytes": 21}, {**base, "http_declared_bytes": 100},
+                        {**base, "finish": "STOP\n::warning::synthetic"},
+                        {**base, "finish": "STOP%0A::warning::synthetic"}, {**base, CANARY: 1}):
+            self.case({"code": "INVALID_SCHEMA", "diagnostics": metrics}, "PROCESS_ERROR")
+
+    def test_declared_bytes_bound_the_reported_observation(self):
+        for observed in (2, 3, 8):
+            with self.subTest(observed=observed):
+                code = "TRANSPORT_ERROR"
+                receipt = {"code": code, "diagnostics": {
+                    "http_declared_bytes": 3, "http_observed_min_bytes": observed, "reviewed_files": 1,
+                }}
+                if observed > 3:
+                    self.case(receipt, "PROCESS_ERROR")
+                else:
+                    self.case(receipt, code, notice="::notice::AI_REVIEW response "
+                              f"http_declared_bytes=3 http_observed_min_bytes={observed} reviewed_files=1\n")
 
     def test_untrusted_child_output_or_status_is_never_reported(self):
         for receipt in (b"", CANARY.encode(), {"code": CANARY}, {"code": []},
