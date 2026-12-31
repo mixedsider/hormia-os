@@ -1,0 +1,140 @@
+{
+  "$id": "urn:hormia:capability:messages:v1",
+  "$comment": "이 스키마는 합성 픽스처의 논리적 숫자 표현을 정의하는 프로필이며 실제 전송 형식의 권위 있는 규격이 아니다. opaque는 픽스처 전용 표식일 뿐 실제로 사용할 수 있는 참조가 아니다. Rust 런타임은 객체를 매핑하기 전에 중복 키를 거부해야 한다. 또한 대상의 동일성을 확인하고 동일한 볼륨 간 이동을 거부하며, 세대가 달라도 목록 내 item_id가 중복되지 않는지, 권한 범위와 증거가 유효한지, 처리한 바이트 수가 전체 바이트 수와 일치하는지 검증해야 한다.",
+  "oneOf": [
+    { "$ref": "#/$defs/listRequest" },
+    { "$ref": "#/$defs/moveRequest" },
+    { "$ref": "#/$defs/listResponse" },
+    { "$ref": "#/$defs/moveResponse" },
+    { "$ref": "#/$defs/replayStatus" }
+  ],
+  "$defs": {
+    "positiveU64": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "bytes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483648
+    },
+    "capabilityRef": {
+      "type": "string",
+      "const": "opaque"
+    },
+    "observedAt": {
+      "type": "string",
+      "minLength": 20,
+      "maxLength": 20,
+      "pattern": "^(([1-9][0-9]{3}|0[1-9][0-9]{2}|00[1-9][0-9]|000[1-9])-((01|03|05|07|08|10|12)-(0[1-9]|[12][0-9]|3[01])|(04|06|09|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|([0-9]{2}(0[48]|[2468][048]|[13579][26])|(0[48]|[2468][048]|[13579][26])00)-02-29)T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z$"
+    },
+    "listEnvelope": {
+      "type": "object",
+      "properties": {
+        "capability_ref": { "$ref": "#/$defs/capabilityRef" }
+      },
+      "required": ["capability_ref"],
+      "additionalProperties": false
+    },
+    "moveEnvelope": {
+      "type": "object",
+      "properties": {
+        "capability_ref": { "$ref": "#/$defs/capabilityRef" },
+        "key": { "$ref": "#/$defs/positiveU64" }
+      },
+      "required": ["capability_ref", "key"],
+      "additionalProperties": false
+    },
+    "listBody": {
+      "type": "object",
+      "properties": {
+        "volume_id": { "$ref": "#/$defs/positiveU64" }
+      },
+      "required": ["volume_id"],
+      "additionalProperties": false
+    },
+    "moveBody": {
+      "type": "object",
+      "properties": {
+        "task_id": { "$ref": "#/$defs/positiveU64" },
+        "action_id": { "$ref": "#/$defs/positiveU64" },
+        "item_id": { "$ref": "#/$defs/positiveU64" },
+        "generation": { "$ref": "#/$defs/positiveU64" },
+        "from": { "$ref": "#/$defs/positiveU64" },
+        "to": { "$ref": "#/$defs/positiveU64" }
+      },
+      "required": ["task_id", "action_id", "item_id", "generation", "from", "to"],
+      "additionalProperties": false
+    },
+    "listRequest": {
+      "type": "object",
+      "properties": {
+        "envelope": { "$ref": "#/$defs/listEnvelope" },
+        "body": { "$ref": "#/$defs/listBody" }
+      },
+      "required": ["envelope", "body"],
+      "additionalProperties": false
+    },
+    "moveRequest": {
+      "type": "object",
+      "properties": {
+        "envelope": { "$ref": "#/$defs/moveEnvelope" },
+        "body": { "$ref": "#/$defs/moveBody" }
+      },
+      "required": ["envelope", "body"],
+      "additionalProperties": false
+    },
+    "listItem": {
+      "type": "object",
+      "properties": {
+        "item_id": { "$ref": "#/$defs/positiveU64" },
+        "generation": { "$ref": "#/$defs/positiveU64" },
+        "size_bytes": { "$ref": "#/$defs/bytes" }
+      },
+      "required": ["item_id", "generation", "size_bytes"],
+      "additionalProperties": false
+    },
+    "listResponse": {
+      "type": "object",
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/listItem" },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "observed_at": { "$ref": "#/$defs/observedAt" }
+      },
+      "required": ["items", "observed_at"],
+      "additionalProperties": false
+    },
+    "moveResponse": {
+      "type": "object",
+      "properties": {
+        "action_id": { "$ref": "#/$defs/positiveU64" },
+        "status": {
+          "type": "string",
+          "const": "Verified"
+        },
+        "item_id": { "$ref": "#/$defs/positiveU64" },
+        "processed_bytes": { "$ref": "#/$defs/bytes" },
+        "evidence_ref": { "$ref": "#/$defs/positiveU64" }
+      },
+      "required": ["action_id", "status", "item_id", "processed_bytes", "evidence_ref"],
+      "additionalProperties": false
+    },
+    "replayStatus": {
+      "type": "object",
+      "properties": {
+        "action_id": { "$ref": "#/$defs/positiveU64" },
+        "status": {
+          "type": "string",
+          "enum": ["Prepared", "Started", "Checking", "Verified", "NotRun", "Review", "Cancelled"]
+        }
+      },
+      "required": ["action_id", "status"],
+      "additionalProperties": false
+    }
+  }
+}

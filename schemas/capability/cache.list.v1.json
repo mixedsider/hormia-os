@@ -1,0 +1,18 @@
+{
+  "definition": {
+    "name": "cache.list.v1",
+    "description": "허용된 재생성 캐시만 조회한다. 보호 원본 탐색에는 쓰지 않는다.",
+    "input": {"volume_id": "volume"},
+    "output": {"items": [{"item_id": "id", "generation": "id", "size_bytes": "bytes"}], "observed_at": "utc"},
+    "permissions": ["volume.allowed_cache.list"],
+    "side_effects": {"mutation": false, "external_transfer": false},
+    "resource_cost": {"max_ms": 1000, "max_read_bytes": 65536, "max_items": 32, "max_item_bytes": 2147483648, "max_tokens": 0},
+    "errors": ["INVALID", "DENIED", "BUDGET", "STOPPED", "UNAVAILABLE"],
+    "verification": ["fresh_time", "allowed_scope", "current_items_and_generations"],
+    "recovery": "repeat_read_if_permitted"
+  },
+  "registration":{"provider":"synthetic","program":"cache","build":1,"version":1,"adapter":1,"generation":1,"contract":1,"route":"static","review":"approved","evidence":"approved","enabled":true,"supported":["synthetic"]},
+  "envelope": {
+    "capability_ref": "opaque"
+  }
+}
