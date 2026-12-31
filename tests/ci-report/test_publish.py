@@ -7,6 +7,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from test_archive import HEAD, DATA, ROW, archive
+from test_report import mixed_results, report
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ci-report"))
@@ -161,6 +162,19 @@ class Publisher(unittest.TestCase):
         self.assertIn("확인할 수 없습니다", body)
         self.assertNotIn("download", self.api.reads)
 
+    def test_complete_mixed_catalog_fits_one_comment(self):
+        results = mixed_results()
+        rows = [dict(kind=kind, name=name, status=status)
+                for (kind, name), status in results.items()]
+        self.api.zip = archive(json.dumps(dict(DATA, tests=rows)).encode())
+        self.api.artifacts[0]["size_in_bytes"] = len(self.api.zip)
+        self.assertEqual(self.send(), "created")
+        self.assertEqual(self.send(), "unchanged")
+        self.assertEqual(len(self.api.writes), 1)
+        body = self.api.comments[0]["body"]
+        self.assertEqual(body.count(report.advisory(results)), 1)
+        self.assertLessEqual(len(body.encode()), 60_000)
+
     def test_untrusted_names_do_not_control_text_or_gates(self):
         data = dict(DATA, tests=[dict(ROW, name="not_a_link", status="failed")])
         self.api.zip = archive(json.dumps(data).encode())
@@ -168,7 +182,7 @@ class Publisher(unittest.TestCase):
         self.send()
         body = self.api.comments[0]["body"]
         self.assertIn("| 시험 | 통과 |", body)
-        self.assertIn("| Rust | 0 | 1 | 0 | 248 | 1 |", body)
+        self.assertIn("| Rust | 0 | 1 | 0 | 266 | 1 |", body)
         self.assertNotIn("not_a_link", body)
 
     def test_reject_stale_trigger_attempt_run_or_head(self):
