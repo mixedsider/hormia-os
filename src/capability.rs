@@ -176,15 +176,32 @@ pub enum Effect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileGrade {
+    Shareable,
+    Restricted,
+}
+
+struct Intermediate {
+    source: Binding,
+    marker: u64,
+    grade: FileGrade,
+    composed: Option<[u64; 2]>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delivery {
     pub recipient: u64,
     pub fields: u64,
     pub until: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shipment {
+    grant: Delivery,
+    payload: Option<[u64; 2]>,
+}
 pub struct Recipient {
     id: u64,
-    arrivals: Vec<(Handoff, u64, Delivery)>,
+    arrivals: Vec<(Handoff, u64, Shipment)>,
 }
 
 impl Recipient {
@@ -198,16 +215,22 @@ impl Recipient {
     pub fn deliveries(&self) -> Vec<(u64, Delivery)> {
         self.arrivals
             .iter()
-            .map(|(_, key, delivery)| (*key, *delivery))
+            .map(|(_, key, shipment)| (*key, shipment.grant))
             .collect()
     }
 
+    pub fn composed_outputs(&self) -> Vec<Vec<u64>> {
+        self.arrivals
+            .iter()
+            .filter_map(|(_, _, shipment)| shipment.payload.map(|payload| payload.to_vec()))
+            .collect()
+    }
     fn witnessed(&self, handoff: &Handoff, key: u64, delivery: Delivery) -> bool {
         self.id == delivery.recipient
             && self
                 .arrivals
                 .iter()
-                .any(|(pin, k, d)| pin == handoff && *k == key && *d == delivery)
+                .any(|(pin, k, shipment)| pin == handoff && *k == key && shipment.grant == delivery)
     }
 }
 
@@ -222,20 +245,47 @@ impl Trust {
             j.delivery = None;
         }
     }
+    fn shipment(&self, j: &Job, grant: Delivery) -> Result<Shipment, Error> {
+        let payload = if j.intermediate.is_some() {
+            let file = j.checked_file(self.static_binding())?;
+            match file.composed {
+                Some([field, _]) if field != grant.fields => return Err(Error::Denied),
+                None if j.selected_field(grant.fields).is_none() => return Err(Error::Denied),
+                payload => payload,
+            }
+        } else {
+            None
+        };
+        Ok(Shipment { grant, payload })
+    }
     pub fn approve_delivery(&mut self, key: u64, grant: Option<Delivery>) -> Result<(), Error> {
         let j = self.check(key, Phase::Published)?;
         if j.sent.is_some() || j.state != ActionState::Started {
             return Err(Error::Stale);
         }
-        self.jobs.get_mut(&key).expect("checked").delivery =
-            grant.filter(|d| d.until > self.now && !j.restricted);
+        let approved = grant
+            .map(|d| self.shipment(j, d))
+            .transpose()?
+            .filter(|s| s.grant.until > self.now && !j.restricted);
+        self.jobs.get_mut(&key).expect("checked").delivery = approved;
         Ok(())
     }
     pub fn deliver(&mut self, key: u64, requested: Delivery) -> Result<(), Error> {
+        self.send_delivery(key, requested, None)
+    }
+
+    fn send_delivery(
+        &mut self,
+        key: u64,
+        requested: Delivery,
+        destination: Option<(&mut Recipient, Handoff)>,
+    ) -> Result<(), Error> {
         let j = self.check(key, Phase::Published)?;
+        let approved = j.delivery.ok_or(Error::Denied)?;
         if j.restricted
             || j.sent.is_some()
-            || j.delivery != Some(requested)
+            || self.shipment(j, requested)? != approved
+            || (j.intermediate.is_some() && (destination.is_none() || approved.payload.is_none()))
             || requested.recipient == 0
             || requested.fields == 0
             || (j.link.is_some()
@@ -247,8 +297,12 @@ impl Trust {
             return Err(Error::Denied);
         }
         let j = self.jobs.get_mut(&key).expect("checked");
-        j.sent = j.delivery.take();
+        j.delivery = None;
+        j.sent = Some(approved.grant);
         self.record(key, Effect::Send, Phase::Published);
+        if let Some((recipient, pin)) = destination {
+            recipient.arrivals.push((pin, key, approved));
+        }
         Ok(())
     }
     pub fn deliveries(&self) -> Vec<(u64, Delivery)> {
@@ -269,9 +323,7 @@ impl Trust {
         }
         let job = self.jobs.get(&key).ok_or(Error::Denied)?;
         let pin = job.link.as_ref().ok_or(Error::Denied)?.handoff.clone();
-        self.deliver(key, requested)?;
-        recipient.arrivals.push((pin, key, requested));
-        Ok(())
+        self.send_delivery(key, requested, Some((recipient, pin)))
     }
 
     pub fn has_delivery_receipt(&self, key: u64) -> bool {
@@ -440,13 +492,37 @@ struct Job {
     registered: Option<Binding>,
     permit: Option<Binding>,
     child: bool,
+    intermediate: Option<Intermediate>,
     output: Option<Vec<u64>>,
     restricted: bool,
-    delivery: Option<Delivery>,
+    delivery: Option<Shipment>,
     sent: Option<Delivery>,
 }
 
 impl Job {
+    fn selected_field(&self, field: u64) -> Option<u64> {
+        let report = self.output.as_ref()?;
+        if field == 0 || report != &self.manifest.expected {
+            return None;
+        }
+        report.iter().copied().find(|&value| value == field)
+    }
+
+    fn checked_file(&self, trusted: Option<Binding>) -> Result<&Intermediate, Error> {
+        let file = self.intermediate.as_ref().ok_or(Error::Denied)?;
+        if self.restricted || self.static_input != Some(file.source) || trusted != Some(file.source)
+        {
+            return Err(Error::Denied);
+        }
+        if let Some([field, marker]) = file.composed
+            && (file.grade != FileGrade::Shareable
+                || marker != file.marker
+                || self.selected_field(field).is_none())
+        {
+            return Err(Error::Denied);
+        }
+        Ok(file)
+    }
     fn charged(&self) -> Budget {
         self.settlements.last().copied().unwrap_or_default()
     }
@@ -1081,6 +1157,7 @@ impl Trust {
                 static_input: None,
                 permit: None,
                 child: false,
+                intermediate: None,
                 output: None,
                 settlements: vec![],
                 finding: None,
@@ -1432,6 +1509,7 @@ impl Trust {
         };
         let j = self.check(key, phase)?;
         let found = match route {
+            Route::Static if j.intermediate.is_some() => return Err(Error::Denied),
             Route::Static => self.static_binding(),
             Route::Dynamic => j.dynamic,
         };
@@ -1467,13 +1545,41 @@ impl Trust {
         Ok(())
     }
 
+    pub fn read_intermediate(
+        &mut self,
+        key: u64,
+        source: Binding,
+        marker: u64,
+        grade: FileGrade,
+    ) -> Result<(), Error> {
+        let j = self.jobs.get(&key).ok_or(Error::Denied)?;
+        if marker == 0 || source.route != Some(Route::Static) || j.static_input.is_some() {
+            return Err(Error::Denied);
+        }
+        self.invoke(key, source)?;
+        self.jobs.get_mut(&key).expect("invoked").intermediate = Some(Intermediate {
+            source,
+            marker,
+            grade,
+            composed: None,
+        });
+        Ok(())
+    }
     pub fn publish(&mut self, key: u64, observed: &[u64]) -> Result<(), Error> {
         let allowed = if self.phase(key) == Some(Phase::Child) {
             Phase::Child
         } else {
             Phase::Running
         };
-        if self.check(key, allowed)?.manifest.expected != observed {
+        let j = self.check(key, allowed)?;
+        if let Some(file) = &j.intermediate
+            && file.grade == FileGrade::Restricted
+            && observed.contains(&file.marker)
+        {
+            self.quarantine(key);
+            return Err(Error::Denied);
+        }
+        if j.manifest.expected != observed {
             self.quarantine(key);
             return Err(Error::Invalid);
         }
@@ -1487,11 +1593,35 @@ impl Trust {
     pub fn report(&self, key: u64) -> Option<&[u64]> {
         self.check(key, Phase::Published).ok()?.output.as_deref()
     }
+    pub fn compose_output(&mut self, key: u64, field: u64) -> Result<(), Error> {
+        let j = self.check(key, Phase::Published)?;
+        let file = j.checked_file(self.static_binding())?;
+        if j.sent.is_some() || j.state != ActionState::Started || file.composed.is_some() {
+            return Err(Error::Denied);
+        }
+        let selected = j.selected_field(field);
+        let j = self.jobs.get_mut(&key).expect("checked");
+        let file = j.intermediate.as_mut().ok_or(Error::Denied)?;
+        if file.grade == FileGrade::Restricted {
+            j.delivery = None;
+            j.restricted = true;
+            return Err(Error::Denied);
+        }
+        file.composed = Some([selected.ok_or(Error::Denied)?, file.marker]);
+        j.delivery = None;
+        Ok(())
+    }
+
+    pub fn composed_output(&self, key: u64) -> Option<&[u64]> {
+        let j = self.check(key, Phase::Published).ok()?;
+        let file = j.checked_file(self.static_binding()).ok()?;
+        Some(file.composed.as_ref()?.as_slice())
+    }
     pub fn rights(&self, key: u64) -> usize {
         self.jobs.get(&key).map_or(0, |j| {
             usize::from(j.permit.is_some())
                 + usize::from(j.child)
-                + usize::from(j.delivery.is_some_and(|d| d.until > self.now))
+                + usize::from(j.delivery.is_some_and(|s| s.grant.until > self.now))
         })
     }
     pub fn child(&mut self, key: u64) -> Result<(), Error> {

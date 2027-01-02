@@ -22,7 +22,7 @@
     "space::need": "공간 회복 시 이동 생략",
     "space::outcome": "이동 후 공간 확보 판정",
     "trust::cutoff": "중지 순서별 호출 횟수",
-    "trust::modes": "기기 내 표식 보고와 바뀐 표식 거부",
+    "trust::modes": "기기 내 표식 보고와 바뀐 표식 거부 · 합성 중간 자료 등급 전파와 수신 표식 차단",
     "trust::seal": "검사 후 빌드 변경 감지",
     "trust::settle": "철회된 이전 버전 복귀 차단",
     "broker_defaults_to_denied": "명시적 허가가 없으면 준비를 거부하고 목적 예산을 소비하거나 예약하지 않는지 확인",
