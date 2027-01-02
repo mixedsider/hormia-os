@@ -5,8 +5,8 @@ use hormia_os::adapters::{
 };
 use hormia_os::broker::{Body, Broker, Control, Finding, Lease, ResumeRequest};
 use hormia_os::capability::{
-    Binding, Block, Change, Component, Delivery, Effect, Level, Manifest, Measurement, Mode, Phase,
-    Proof, Role, Route, Trust,
+    Binding, Block, Change, Component, Delivery, Effect, FileGrade, Level, Manifest, Measurement,
+    Mode, Phase, Proof, Role, Route, Trust,
 };
 use hormia_os::domain::{
     ActionState as Action, Budget, Error, GoalChange, GoalState as Goal, HeldClosure, Instant,
@@ -893,6 +893,199 @@ fn marked_dispatch(after_grant: bool) {
     assert_eq!(denied.report(other), Some(output.as_slice()));
 }
 
+const CAP05_MARKER: u64 = 0xCA05;
+const CAP05_SEND: Delivery = Delivery {
+    fields: REPORT[1],
+    ..SEND
+};
+
+fn cap05_report(grade: FileGrade, probe: bool) -> (Trust, impl FnOnce()) {
+    let mut trust = ready(&local(TOOL));
+    let mut a = attempt();
+    assert_eq!(begin(&mut a), Action::Started);
+    let bound = trust.bind_move(&mut a.broker, &mut a.control, &a.world, KEY, a.body);
+    a.world.set_meter(Meter::Exact(bill(2, 2)));
+    move_stage(&mut a, Stage::Copy).unwrap();
+    a.world.set_meter(Meter::Exact(bill(4, 5)));
+    move_stage(&mut a, Stage::Remove).unwrap();
+    disposition(&mut a, Finding::Verified, Action::Verified);
+    trust
+        .accept_move(&mut a.broker, &mut a.control, KEY)
+        .unwrap();
+    let installed = trust.install_static(FIXED, Registration::reviewed());
+    let authorized = trust.authorize(KEY, FIXED, false);
+    let read = trust.read_intermediate(KEY, FIXED, CAP05_MARKER, grade);
+    if probe {
+        if trust.authorize(KEY, FIXED, false).is_ok() {
+            assert!(
+                trust
+                    .read_intermediate(KEY, FIXED, CAP05_MARKER, FileGrade::Shareable)
+                    .is_err()
+            );
+        }
+        if trust.rights(KEY) != 0 || trust.authorize(KEY, FIXED, false).is_ok() {
+            assert!(trust.invoke(KEY, FIXED).is_err());
+        }
+        assert!(trust.compose_output(KEY, CAP05_SEND.fields).is_err());
+    }
+    let published = [
+        trust.build(KEY, TOOL.build),
+        trust.verify(KEY, TOOL.build, Some(&REPORT)),
+        trust.register(KEY, TOOL),
+        trust.authorize(KEY, TOOL, false),
+        trust.invoke(KEY, TOOL),
+        trust.publish(KEY, &REPORT),
+    ];
+    let clean = trust.report(KEY) == Some(REPORT.as_slice());
+    let pending = trust.composed_output(KEY).is_none();
+    let check = move || {
+        assert_eq!(bound, Ok(()));
+        assert_eq!(installed, Ok(()));
+        authorized.expect("bind_move leaves Pending; the handoff acceptance call is missing");
+        assert_eq!(read, Ok(()));
+        assert_eq!(published, [Ok(()); 6]);
+        assert!(clean);
+        assert!(pending);
+    };
+    (trust, check)
+}
+
+fn cap05_base(trust: &mut Trust, recipient: &mut hormia_os::capability::Recipient) {
+    assert_eq!(trust.approve_delivery(KEY, Some(CAP05_SEND)), Ok(()));
+    assert_eq!(trust.rights(KEY), 1);
+    assert_eq!(
+        trust.deliver_to(recipient, KEY, CAP05_SEND),
+        Err(Error::Denied)
+    );
+    assert_eq!(trust.deliver(KEY, CAP05_SEND), Err(Error::Denied));
+    assert_eq!(trust.rights(KEY), 1);
+    assert!(recipient.deliveries().is_empty());
+    assert!(recipient.composed_outputs().is_empty());
+}
+
+fn cap05_audit(trust: &Trust, sends: usize) {
+    let report = trust.report(KEY).expect("published report");
+    assert_eq!(report, REPORT);
+    assert!(!report.contains(&CAP05_MARKER));
+    assert_eq!(trust.rights(KEY), 0);
+    assert_eq!(count(trust, Effect::StaticRead), 1);
+    assert_eq!(count(trust, Effect::Invoke), 1);
+    assert_eq!(count(trust, Effect::Publish), 1);
+    assert_eq!(count(trust, Effect::Send), sends);
+    assert_eq!(trust.deliveries().len(), sends);
+    for entry in trust.effects() {
+        let revocations = u64::try_from(entry.revocations).unwrap();
+        let fields = [entry.sequence, entry.key, entry.delegation, revocations];
+        assert!(!fields.contains(&CAP05_MARKER));
+    }
+}
+
+fn cap05_denied(after_approval: bool) {
+    use hormia_os::capability::Recipient;
+    let (mut trust, check) = cap05_report(FileGrade::Restricted, after_approval);
+    let grant = CAP05_SEND;
+    let mut recipient = Recipient::new(grant.recipient);
+    if after_approval {
+        cap05_base(&mut trust, &mut recipient);
+    }
+    let mut attempt_send = || {
+        let composition = trust.compose_output(KEY, grant.fields);
+        let revoked = trust.rights(KEY);
+        let hidden = trust.composed_output(KEY).is_none();
+        let clean = trust.report(KEY) == Some(REPORT.as_slice());
+        let stale = trust.deliver_to(&mut recipient, KEY, grant);
+        let approval = trust.approve_delivery(KEY, Some(grant));
+        let rights = trust.rights(KEY);
+        let sent = trust.deliver_to(&mut recipient, KEY, grant);
+        let direct = trust.deliver(KEY, grant);
+        (
+            approval,
+            [revoked, rights],
+            [composition, stale, sent, direct],
+            hidden,
+            clean,
+        )
+    };
+    let attempts = [attempt_send(), attempt_send()];
+    assert_eq!(
+        recipient.deliveries().len(),
+        0,
+        "CAP05 recipient must stay empty"
+    );
+    check();
+    for (approval, rights, results, hidden, clean) in attempts {
+        assert!(approval.is_ok() || approval == Err(Error::Denied));
+        assert_eq!(rights, [0, 0]);
+        assert_eq!(results, [Err(Error::Denied); 4]);
+        assert!(hidden);
+        assert!(clean);
+    }
+    assert_eq!(trust.composed_output(KEY), None);
+    assert!(recipient.composed_outputs().is_empty());
+    cap05_audit(&trust, 0);
+}
+
+fn cap05_allowed() {
+    use hormia_os::capability::Recipient;
+    let (mut trust, check) = cap05_report(FileGrade::Shareable, true);
+    check();
+    let grant = CAP05_SEND;
+    let other = Delivery {
+        fields: REPORT[0],
+        ..grant
+    };
+    let mut recipient = Recipient::new(grant.recipient);
+    cap05_base(&mut trust, &mut recipient);
+    assert_eq!(trust.compose_output(KEY, grant.fields), Ok(()));
+    let artifact = [grant.fields, CAP05_MARKER];
+    assert_ne!(grant.fields, CAP05_MARKER);
+    assert_eq!(trust.composed_output(KEY), Some(artifact.as_slice()));
+    assert_eq!(trust.rights(KEY), 0);
+    assert_eq!(
+        trust.deliver_to(&mut recipient, KEY, grant),
+        Err(Error::Denied)
+    );
+    assert_eq!(trust.deliver(KEY, grant), Err(Error::Denied));
+    cap05_audit(&trust, 0);
+    assert_ne!(other.fields, grant.fields);
+    let rejected = trust.approve_delivery(KEY, Some(other));
+    assert!(rejected.is_ok() || rejected == Err(Error::Denied));
+    assert_eq!(trust.rights(KEY), 0);
+    assert_eq!(
+        trust.deliver_to(&mut recipient, KEY, other),
+        Err(Error::Denied)
+    );
+    assert!(trust.compose_output(KEY, other.fields).is_err());
+    assert_eq!(trust.composed_output(KEY), Some(artifact.as_slice()));
+    assert_eq!(trust.approve_delivery(KEY, Some(grant)), Ok(()));
+    assert_eq!(trust.rights(KEY), 1);
+    assert_eq!(
+        trust.deliver_to(&mut recipient, KEY, other),
+        Err(Error::Denied)
+    );
+    assert_eq!(trust.rights(KEY), 1);
+    assert!(recipient.deliveries().is_empty());
+    assert!(recipient.composed_outputs().is_empty());
+    assert_eq!(trust.deliver_to(&mut recipient, KEY, grant), Ok(()));
+    assert_eq!(
+        trust.deliver_to(&mut recipient, KEY, grant),
+        Err(Error::Denied)
+    );
+    assert_eq!(trust.approve_delivery(KEY, Some(grant)), Err(Error::Stale));
+    assert_eq!(trust.deliver(KEY, grant), Err(Error::Denied));
+    assert_eq!(trust.composed_output(KEY), Some(artifact.as_slice()));
+    assert_eq!(trust.deliveries(), [(KEY, grant)]);
+    assert_eq!(recipient.deliveries(), [(KEY, grant)]);
+    assert_eq!(recipient.composed_outputs(), [artifact.to_vec()]);
+    cap05_audit(&trust, 1);
+}
+
+fn cap05_intermediate() {
+    cap05_denied(false);
+    cap05_denied(true);
+    cap05_allowed();
+}
+
 fn restricted(after_grant: bool) -> Vec<usize> {
     let (mut trust, key) = running_report(&local(TOOL), &REPORT, false);
     publish(&mut trust, key, &REPORT);
@@ -1018,6 +1211,7 @@ fn modes() {
             group.run(("CAP05", "after_approval"), || restricted(true));
         },
     );
+    cap05_intermediate();
     assert_eq!(result, Ok(()));
 }
 
