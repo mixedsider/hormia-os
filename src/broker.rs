@@ -5,7 +5,7 @@ use crate::{
         SyntheticItem,
         phase2::{Meter, Stage, Timing, World},
     },
-    domain::{ActionState, Budget, Error, Instant, Target, Task},
+    domain::{ActionEvent, ActionState, Budget, Error, Instant, Target, Task},
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -81,6 +81,107 @@ struct Entry {
     window: Window,
     finding: Option<Finding>,
     evidence: [Option<Timing>; 2],
+    handoff: Option<Handoff>,
+    disposition: Disposition,
+    accounted: bool,
+}
+
+struct Origin {
+    issuer: Arc<()>,
+    key: u64,
+    body: Body,
+    grant_id: u64,
+    retry_count: u64,
+}
+
+// 결속마다 별개의 주소를 보존한다.
+#[derive(Clone)]
+pub(crate) struct Handoff(Arc<Origin>);
+
+impl PartialEq for Handoff {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Handoff {}
+
+impl Handoff {
+    fn matches(&self, issuer: &Arc<()>, key: u64, entry: &Entry) -> bool {
+        let pin = &self.0;
+        Arc::ptr_eq(&pin.issuer, issuer)
+            && pin.key == key
+            && pin.body == entry.body
+            && pin.grant_id == entry.grant_id
+            && pin.retry_count == entry.retry_count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Abandonment {
+    pub operator: u64,
+    pub rationale: u64,
+    pub residual_risk: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    Pending,
+    Accepted,
+    Held(Error),
+    Abandoned(Abandonment),
+}
+
+// 영수증은 실행 권한이 아니다.
+#[derive(Clone)]
+pub struct ExecutionReceipt {
+    issuer: Arc<()>,
+    key: u64,
+    entry: Entry,
+    finding: Finding,
+}
+
+impl ExecutionReceipt {
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+    pub fn body(&self) -> Body {
+        self.entry.body
+    }
+    pub fn grant_id(&self) -> u64 {
+        self.entry.grant_id
+    }
+    pub fn retry_count(&self) -> u64 {
+        self.entry.retry_count
+    }
+    pub fn state(&self) -> ActionState {
+        self.entry.state
+    }
+    pub fn finding(&self) -> Finding {
+        self.finding
+    }
+    pub fn used(&self) -> Budget {
+        self.entry.used
+    }
+    pub fn pending(&self) -> Budget {
+        self.entry.held
+    }
+    pub fn settled(&self) -> bool {
+        self.entry.accounted && self.entry.held == Budget::default()
+    }
+    pub fn timing(&self, stage: Stage) -> Option<(Instant, Option<Instant>)> {
+        let t = self.entry.evidence[match stage {
+            Stage::Copy => 0,
+            Stage::Remove => 1,
+        }]?;
+        Some((t.call, t.durable))
+    }
+    pub fn issued_by(&self, control: &Control) -> bool {
+        Arc::ptr_eq(&self.issuer, &control.issuer)
+    }
+    pub(crate) fn matches(&self, pin: &Handoff) -> bool {
+        self.entry.handoff.as_ref() == Some(pin) && pin.matches(&self.issuer, self.key, &self.entry)
+    }
 }
 
 pub struct Lease {
@@ -547,6 +648,200 @@ impl Control {
 }
 
 impl Broker {
+    pub(crate) fn task_pin(
+        &self,
+        control: &Control,
+        world: &World,
+        key: u64,
+        body: Body,
+    ) -> Result<Handoff, Error> {
+        self.latest(control)?;
+        control.running()?;
+        control.world(world)?;
+        let entry = self.ledger.entries.get(&key).ok_or(Error::KeyConflict)?;
+        let pin = entry.handoff.as_ref().ok_or(Error::KeyConflict)?;
+        if !pin.matches(&control.issuer, key, entry)
+            || entry.body != body
+            || entry.state != ActionState::Started
+            || entry.disposition != Disposition::Pending
+            || entry.grant_id == 0
+            || entry.evidence != [None, None]
+            || !world.matches(body)
+            || [Stage::Copy, Stage::Remove]
+                .into_iter()
+                .any(|stage| world.timing(key, entry.grant_id, stage).is_some())
+        {
+            return Err(Error::Stale);
+        }
+        Ok(pin.clone())
+    }
+    pub(crate) fn bind_move(
+        &mut self,
+        control: &mut Control,
+        world: &World,
+        key: u64,
+        expected: Body,
+        receiver: &mut Option<Handoff>,
+    ) -> Result<(), Error> {
+        self.latest(control)?;
+        control.world(world)?;
+        let mut entry = self
+            .ledger
+            .entries
+            .get(&key)
+            .ok_or(Error::KeyConflict)?
+            .clone();
+        if entry.body != expected
+            || receiver
+                .as_ref()
+                .is_some_and(|p| !p.matches(&control.issuer, key, &entry))
+        {
+            return Err(Error::KeyConflict);
+        }
+        if entry.handoff.is_some() {
+            return (entry.handoff.as_ref() == receiver.as_ref())
+                .then_some(())
+                .ok_or(Error::KeyConflict);
+        }
+        control.running()?;
+        if entry.state != ActionState::Started
+            || !world.matches(expected)
+            || [Stage::Copy, Stage::Remove]
+                .into_iter()
+                .any(|stage| world.timing(key, entry.grant_id, stage).is_some())
+        {
+            return Err(Error::Stale);
+        }
+        // 응답 유실에도 같은 수신자만 재시도한다.
+        let pin = receiver.get_or_insert_with(|| {
+            Handoff(Arc::new(Origin {
+                issuer: Arc::clone(&control.issuer),
+                key,
+                body: expected,
+                grant_id: entry.grant_id,
+                retry_count: entry.retry_count,
+            }))
+        });
+        entry.handoff = Some(pin.clone());
+        self.record(control, key, entry)
+    }
+
+    pub(crate) fn check_task_receipt(
+        &self,
+        control: &Control,
+        world: &World,
+        receipt: &ExecutionReceipt,
+    ) -> Result<(), Error> {
+        control.world(world)?;
+        let entry = self
+            .ledger
+            .entries
+            .get(&receipt.key())
+            .ok_or(Error::KeyConflict)?;
+        let state = if matches!(entry.disposition, Disposition::Abandoned(_)) {
+            ActionState::Cancelled
+        } else {
+            receipt.state()
+        };
+        if entry.state != state
+            || entry.handoff != receipt.entry.handoff
+            || entry.body != receipt.body()
+            || entry.grant_id != receipt.grant_id()
+            || entry.retry_count != receipt.retry_count()
+            || entry.evidence != receipt.entry.evidence
+            || entry.finding != Some(receipt.finding())
+            || entry.used != receipt.used()
+            || entry.held != receipt.pending()
+            || entry.accounted != receipt.entry.accounted
+        {
+            return Err(Error::KeyConflict);
+        }
+        Ok(())
+    }
+    pub fn receipt(&self, control: &Control, key: u64) -> Result<ExecutionReceipt, Error> {
+        self.latest(control)?;
+        let entry = self.ledger.entries.get(&key).ok_or(Error::KeyConflict)?;
+        if !matches!(entry.state, ActionState::Verified | ActionState::Review) {
+            return Err(Error::Stale);
+        }
+        Ok(ExecutionReceipt {
+            issuer: Arc::clone(&control.issuer),
+            key,
+            entry: entry.clone(),
+            finding: entry.finding.ok_or(Error::Unknown)?,
+        })
+    }
+
+    pub fn disposition(&self, control: &Control, key: u64) -> Result<Disposition, Error> {
+        self.latest(control)?;
+        self.ledger
+            .entries
+            .get(&key)
+            .filter(|e| e.handoff.is_some())
+            .map(|e| e.disposition)
+            .ok_or(Error::KeyConflict)
+    }
+
+    pub(crate) fn acknowledge(
+        &mut self,
+        control: &mut Control,
+        receipt: &ExecutionReceipt,
+        audit: Option<Abandonment>,
+    ) -> Result<Disposition, Error> {
+        self.latest(control)?;
+        let key = receipt.key;
+        let current = self.ledger.entries.get(&key).ok_or(Error::KeyConflict)?;
+        let mut next = receipt.entry.clone();
+        if !receipt.issued_by(control) || next.handoff.is_none() || next.handoff != current.handoff
+        {
+            return Err(Error::KeyConflict);
+        }
+        if let Disposition::Abandoned(prior) = current.disposition {
+            return (audit == Some(prior))
+                .then_some(current.disposition)
+                .ok_or(Error::KeyConflict);
+        }
+        next.disposition = current.disposition;
+        if &next != current {
+            return Err(Error::KeyConflict);
+        }
+        next.disposition = if let Some(a) = audit {
+            if [a.operator, a.rationale, a.residual_risk].contains(&0) {
+                return Err(Error::Invalid);
+            }
+            if next.state != ActionState::Review
+                || receipt.finding != Finding::Partial
+                || !matches!(next.evidence, [Some(_), None])
+                || !receipt.settled()
+            {
+                return Err(Error::Denied);
+            }
+            next.state = next
+                .state
+                .apply(ActionEvent::ReconciledHumanAbandonment)
+                .ok_or(Error::Stale)?;
+            Disposition::Abandoned(a)
+        } else {
+            if current.disposition != Disposition::Pending {
+                return Ok(current.disposition);
+            }
+            control.running()?;
+            match receipt.finding {
+                Finding::Verified
+                    if next.state == ActionState::Verified
+                        && receipt.settled()
+                        && matches!(next.evidence, [Some(_), Some(_)]) =>
+                {
+                    Disposition::Accepted
+                }
+                Finding::Partial => Disposition::Held(Error::Partial),
+                _ => Disposition::Held(Error::Unknown),
+            }
+        };
+        let outcome = next.disposition;
+        self.record(control, key, next)?;
+        Ok(outcome)
+    }
     pub fn prepare(
         &mut self,
         control: &mut Control,
@@ -564,7 +859,11 @@ impl Broker {
                 Err(Error::KeyConflict)
             };
         }
-        if self.ledger.entries.values().any(|entry| entry.body == body) {
+        if self.ledger.entries.values().any(|entry| {
+            entry.body == body
+                || (entry.body.task == body.task
+                    && matches!(entry.disposition, Disposition::Abandoned(_)))
+        }) {
             return Err(Error::KeyConflict);
         }
         self.reserve(control, key, body, reservation)?;
@@ -581,6 +880,9 @@ impl Broker {
                 window: lease.ok_or(Error::Denied)?.window,
                 finding: None,
                 evidence: [None, None],
+                handoff: None,
+                disposition: Disposition::Pending,
+                accounted: false,
             },
         )?;
         Ok(ActionState::Prepared)
@@ -597,6 +899,7 @@ impl Broker {
         let mut entry = self.ledger.entries.get(&key).ok_or(Error::Denied)?.clone();
         let grant_id = control.authorize(entry.body, Some(lease))?;
         if entry.state != ActionState::NotRun
+            || entry.handoff.is_some()
             || grant_id <= entry.grant_id
             || entry.held != Budget::default()
         {
@@ -764,6 +1067,16 @@ impl Broker {
                         .meter(key, entry.grant_id, Stage::Copy)
                         .unwrap_or(Meter::Unavailable);
                     let removal = world.meter(key, entry.grant_id, Stage::Remove);
+                    // 잔여량이 0이어도 부분 측정은 확정값이 아니다.
+                    entry.accounted = match (entry.evidence, copy, removal) {
+                        ([Some(_), None], Meter::Exact(used), None) => {
+                            entry.held.remaining(used).is_ok()
+                        }
+                        ([Some(_), Some(_)], Meter::Exact(first), Some(Meter::Exact(total))) => {
+                            total.remaining(first).is_ok() && entry.held.remaining(total).is_ok()
+                        }
+                        _ => false,
+                    };
                     settle(entry.held, copy, removal)
                 };
                 entry.used = used;

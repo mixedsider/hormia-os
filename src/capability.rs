@@ -1,5 +1,7 @@
 //! In-memory trust decisions over synthetic identifiers and data only.
 //! No loader, external I/O, credentials, OS enforcement or real execution.
+use crate::adapters::phase2::World;
+use crate::broker::{Abandonment, Body, Broker, Control, Disposition, ExecutionReceipt, Handoff};
 use crate::domain::{ActionEvent, ActionState, Budget, ControlState, Error, Target};
 use crate::domain::{GoalChange, GoalEvent, GoalState, HeldClosure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,6 +182,35 @@ pub struct Delivery {
     pub until: u64,
 }
 
+pub struct Recipient {
+    id: u64,
+    arrivals: Vec<(Handoff, u64, Delivery)>,
+}
+
+impl Recipient {
+    pub fn new(id: u64) -> Self {
+        Self {
+            id,
+            arrivals: vec![],
+        }
+    }
+
+    pub fn deliveries(&self) -> Vec<(u64, Delivery)> {
+        self.arrivals
+            .iter()
+            .map(|(_, key, delivery)| (*key, *delivery))
+            .collect()
+    }
+
+    fn witnessed(&self, handoff: &Handoff, key: u64, delivery: Delivery) -> bool {
+        self.id == delivery.recipient
+            && self
+                .arrivals
+                .iter()
+                .any(|(pin, k, d)| pin == handoff && *k == key && *d == delivery)
+    }
+}
+
 impl Trust {
     pub fn tick(&mut self, now: u64) {
         self.now = self.now.max(now);
@@ -207,6 +238,10 @@ impl Trust {
             || j.delivery != Some(requested)
             || requested.recipient == 0
             || requested.fields == 0
+            || (j.link.is_some()
+                && j.output
+                    .as_ref()
+                    .is_none_or(|fields| !fields.contains(&requested.fields)))
             || self.now >= requested.until
         {
             return Err(Error::Denied);
@@ -221,6 +256,61 @@ impl Trust {
             .iter()
             .filter_map(|(&key, j)| j.sent.map(|d| (key, d)))
             .collect()
+    }
+
+    pub fn deliver_to(
+        &mut self,
+        recipient: &mut Recipient,
+        key: u64,
+        requested: Delivery,
+    ) -> Result<(), Error> {
+        if recipient.id != requested.recipient {
+            return Err(Error::Denied);
+        }
+        let job = self.jobs.get(&key).ok_or(Error::Denied)?;
+        let pin = job.link.as_ref().ok_or(Error::Denied)?.handoff.clone();
+        self.deliver(key, requested)?;
+        recipient.arrivals.push((pin, key, requested));
+        Ok(())
+    }
+
+    pub fn has_delivery_receipt(&self, key: u64) -> bool {
+        self.jobs
+            .get(&key)
+            .and_then(|j| j.link.as_ref())
+            .is_some_and(|link| link.delivery_witnessed)
+    }
+
+    pub fn confirm_delivery(&mut self, recipient: &Recipient, key: u64) -> Result<(), Error> {
+        if self.state(key) == Some(ActionState::Started) {
+            self.check(key, Phase::Published)?;
+        }
+        let j = self.jobs.get_mut(&key).ok_or(Error::Invalid)?;
+        let link = j.link.as_mut().ok_or(Error::Denied)?;
+        let sent = j.sent.ok_or(Error::Denied)?;
+        // 기존 위임은 발송 기록 대조에만 쓴다.
+        let recorded = self
+            .effects
+            .iter()
+            .any(|e| e.key == key && e.kind == Effect::Send && e.delegation == link.generation);
+        if !recorded
+            || !recipient.witnessed(&link.handoff, key, sent)
+            || link.disposition != Disposition::Accepted
+            || link.manifest != j.manifest
+            || link.generation != j.generation
+            || link.reservation != j.reservation
+            || j.output.as_ref() != Some(&link.manifest.expected)
+            || !link.manifest.expected.contains(&sent.fields)
+        {
+            return Err(Error::KeyConflict);
+        }
+        if link.delivery_witnessed && j.state == ActionState::Verified {
+            return Ok(());
+        }
+        link.delivery_witnessed = true;
+        let used = j.metered;
+        let measured = (link.send_metered && !j.group_exhausted(used)).then_some(used);
+        self.settle(key, measured, false)
     }
 }
 
@@ -301,7 +391,37 @@ fn zip_budget(a: Budget, b: Budget, op: fn(u64, u64) -> u64) -> Budget {
     }
 }
 
+struct Link {
+    handoff: Handoff,
+    manifest: Manifest,
+    generation: u64,
+    reservation: Budget,
+    receipt: Option<ExecutionReceipt>,
+    disposition: Disposition,
+    delivery_witnessed: bool,
+    send_metered: bool,
+    claimed: bool,
+    abandonment: Option<Abandonment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReceiverAudit {
+    pub disposition: Disposition,
+    pub action: ActionState,
+    pub goal: GoalState,
+    pub finding: Option<Error>,
+    pub received: usize,
+    pub late: usize,
+    pub charged: Budget,
+    pub pending: Budget,
+    pub fresh: bool,
+    pub quarantined: bool,
+    pub delivery_witnessed: bool,
+    pub abandonment: Option<Abandonment>,
+}
+
 struct Job {
+    link: Option<Link>,
     manifest: Manifest,
     reservation: Budget,
     // Append-only cumulative observations, not additive invoices.
@@ -342,6 +462,13 @@ impl Job {
     }
 
     fn pending(&self) -> Budget {
+        if let Some(link) = &self.link
+            && matches!(link.disposition, Disposition::Abandoned(_))
+            && self.state == ActionState::Cancelled
+            && self.settlements.is_empty()
+        {
+            return Budget::default();
+        }
         if !self.settlements.is_empty() && !self.receipts_changed() {
             return Budget::default();
         }
@@ -439,6 +566,204 @@ impl Trust {
     pub fn revoke(&mut self, block: Block) {
         self.change(Change::Revoke(block));
     }
+    pub fn bind_move(
+        &mut self,
+        broker: &mut Broker,
+        control: &mut Control,
+        world: &World,
+        key: u64,
+        expected: Body,
+    ) -> Result<(), Error> {
+        let job = self.jobs.get(&key).ok_or(Error::Invalid)?;
+        if job.link.is_none() {
+            self.check(key, Phase::Prepared)?;
+            if job.state != ActionState::Prepared || job.permit.is_some() {
+                return Err(Error::Stale);
+            }
+        }
+        let mut pin = job.link.as_ref().map(|link| link.handoff.clone());
+        let result = broker.bind_move(control, world, key, expected, &mut pin);
+        if job.link.is_none()
+            && let Some(handoff) = pin
+        {
+            let job = self.jobs.get_mut(&key).ok_or(Error::Invalid)?;
+            job.link = Some(Link {
+                handoff,
+                manifest: job.manifest.clone(),
+                generation: job.generation,
+                reservation: job.reservation,
+                receipt: None,
+                disposition: Disposition::Pending,
+                delivery_witnessed: false,
+                send_metered: false,
+                claimed: false,
+                abandonment: None,
+            });
+        }
+        result
+    }
+
+    fn task_link(&self, key: u64, pin: &Handoff) -> Result<(&Job, &Link), Error> {
+        let job = self.jobs.get(&key).ok_or(Error::KeyConflict)?;
+        let link = job.link.as_ref().ok_or(Error::KeyConflict)?;
+        if &link.handoff != pin
+            || link.manifest != job.manifest
+            || link.generation != job.generation
+            || link.reservation != job.reservation
+        {
+            return Err(Error::KeyConflict);
+        }
+        Ok((job, link))
+    }
+
+    pub(crate) fn claim_task(&mut self, key: u64, pin: &Handoff) -> Result<(), Error> {
+        let (job, link) = self.task_link(key, pin)?;
+        if link.claimed
+            || link.receipt.is_some()
+            || link.disposition != Disposition::Pending
+            || job.state != ActionState::Prepared
+            || job.phase != Phase::Prepared
+            || job.goal != GoalState::Active
+            || job.permit.is_some()
+            || job.generation != self.generation
+            || self.control != ControlState::Running
+            || self.eligible(&job.manifest).is_err()
+        {
+            return Err(Error::Denied);
+        }
+        self.jobs
+            .get_mut(&key)
+            .and_then(|j| j.link.as_mut())
+            .ok_or(Error::Invalid)?
+            .claimed = true;
+        Ok(())
+    }
+
+    pub(crate) fn task_evidence(
+        &self,
+        key: u64,
+        pin: &Handoff,
+    ) -> Result<(&ExecutionReceipt, ReceiverAudit), Error> {
+        let (job, link) = self.task_link(key, pin)?;
+        if !link.claimed {
+            return Err(Error::Denied);
+        }
+        let receipt = link.receipt.as_ref().ok_or(Error::Unknown)?;
+        let inactive = matches!(link.disposition, Disposition::Abandoned(_))
+            && job.state == ActionState::Cancelled
+            && job.receipts() == Some(0);
+        Ok((
+            receipt,
+            ReceiverAudit {
+                disposition: link.disposition,
+                action: job.state,
+                goal: job.goal,
+                finding: job.finding,
+                received: job.received,
+                late: job.late,
+                charged: job.charged(),
+                pending: job.pending(),
+                fresh: !job.receipts_changed() && (inactive || !job.settlements.is_empty()),
+                quarantined: job.phase == Phase::Quarantined,
+                delivery_witnessed: link.delivery_witnessed,
+                abandonment: link.abandonment,
+            },
+        ))
+    }
+    pub fn receipt(&self, key: u64) -> Option<&ExecutionReceipt> {
+        self.jobs.get(&key)?.link.as_ref()?.receipt.as_ref()
+    }
+
+    pub fn disposition(&self, key: u64) -> Option<Disposition> {
+        Some(self.jobs.get(&key)?.link.as_ref()?.disposition)
+    }
+
+    pub fn finding(&self, key: u64) -> Option<Error> {
+        self.jobs.get(&key)?.finding
+    }
+
+    pub fn accept_move(
+        &mut self,
+        broker: &mut Broker,
+        control: &mut Control,
+        key: u64,
+    ) -> Result<(), Error> {
+        self.exchange(broker, control, key, None)
+    }
+
+    pub fn abandon_move(
+        &mut self,
+        broker: &mut Broker,
+        control: &mut Control,
+        key: u64,
+        audit: Abandonment,
+    ) -> Result<(), Error> {
+        self.exchange(broker, control, key, Some(audit))
+    }
+
+    fn exchange(
+        &mut self,
+        broker: &mut Broker,
+        control: &mut Control,
+        key: u64,
+        audit: Option<Abandonment>,
+    ) -> Result<(), Error> {
+        let job = self.jobs.get_mut(&key).ok_or(Error::KeyConflict)?;
+        let link = job.link.as_mut().ok_or(Error::KeyConflict)?;
+        if link.manifest != job.manifest
+            || link.generation != job.generation
+            || link.reservation != job.reservation
+        {
+            return Err(Error::KeyConflict);
+        }
+        if audit.is_some()
+            && (!matches!(job.state, ActionState::Prepared | ActionState::Cancelled)
+                || self.effects.iter().any(|e| e.key == key))
+        {
+            return Err(Error::Denied);
+        }
+        // 증거 보관과 접수 확정을 구분한다.
+        if link.receipt.is_none() {
+            let receipt = broker.receipt(control, key)?;
+            if !receipt.matches(&link.handoff) {
+                return Err(Error::KeyConflict);
+            }
+            link.receipt = Some(receipt);
+        }
+        let receipt = link.receipt.as_ref().ok_or(Error::Unknown)?;
+        if !receipt.issued_by(control) {
+            return Err(Error::KeyConflict);
+        }
+        // 첫 접수에만 현재 위임을 확인한다.
+        if audit.is_none() && broker.disposition(control, key)? == Disposition::Pending {
+            let job = self.jobs.get(&key).ok_or(Error::KeyConflict)?;
+            if job.state != ActionState::Prepared
+                || job.phase != Phase::Prepared
+                || job.generation != self.generation
+                || job.permit.is_some()
+                || self.eligible(&job.manifest).is_err()
+            {
+                return Err(Error::Stale);
+            }
+        }
+        let link = self
+            .jobs
+            .get_mut(&key)
+            .and_then(|j| j.link.as_mut())
+            .ok_or(Error::KeyConflict)?;
+        let receipt = link.receipt.as_ref().ok_or(Error::Unknown)?;
+        link.disposition = broker.acknowledge(control, receipt, audit)?;
+        match link.disposition {
+            Disposition::Accepted => Ok(()),
+            Disposition::Held(error) => Err(error),
+            Disposition::Abandoned(_) => {
+                self.quarantine(key);
+                Ok(())
+            }
+            Disposition::Pending => Err(Error::Unavailable),
+        }
+    }
+
     pub fn state(&self, key: u64) -> Option<ActionState> {
         self.jobs.get(&key).map(|j| j.state)
     }
@@ -490,7 +815,16 @@ impl Trust {
     /// Monotone cumulative reading for the parent and all of its children.
     pub fn meter_group(&mut self, key: u64, used: Budget) -> Result<(), Error> {
         let j = self.jobs.get_mut(&key).ok_or(Error::Invalid)?;
-        if j.state != ActionState::Started {
+        let mut late = false;
+        if let Some(link) = &mut j.link
+            && j.sent.is_some()
+            && j.settlements.is_empty()
+        {
+            // 계측 실패 시 누적 하한만 남긴다.
+            link.send_metered = false;
+            late = j.state == ActionState::Review && link.delivery_witnessed;
+        }
+        if j.state != ActionState::Started && !late {
             return Err(Error::Stale);
         }
         if used.remaining(j.metered).is_err() {
@@ -501,6 +835,9 @@ impl Trust {
         if j.group_exhausted(used) {
             self.quarantine(key);
             return Err(Error::Budget);
+        }
+        if let Some(link) = &mut j.link {
+            link.send_metered = j.sent.is_some() && used.cost_units != 0;
         }
         Ok(())
     }
@@ -552,7 +889,28 @@ impl Trust {
     /// Independent boundary trace plus supplier acknowledgement and metered usage.
     /// Incomplete evidence never refunds a reservation or erases a request.
     pub fn reconcile(&mut self, w: Measurement) -> Result<(), Error> {
-        let j = self.jobs.get_mut(&w.key).ok_or(Error::Invalid)?;
+        let j = self.jobs.get(&w.key).ok_or(Error::Invalid)?;
+        // 발송자의 측정값은 수신 증거가 아니다.
+        if j.link.is_some() && j.sent.is_some() {
+            return self.settle(w.key, None, false);
+        }
+        let actual = self
+            .effects
+            .iter()
+            .filter(|e| e.key == w.key)
+            .map(|e| e.kind);
+        let not_run = w.effects.is_empty() && w.accepted == Some(false);
+        let measured = w.used.filter(|_| {
+            actual.eq(w.effects.iter().copied())
+                && (not_run || !w.effects.is_empty() && w.accepted == Some(true))
+                && w.received == j.received
+                && w.late == j.late
+        });
+        self.settle(w.key, measured, not_run)
+    }
+
+    fn settle(&mut self, key: u64, measured: Option<Budget>, not_run: bool) -> Result<(), Error> {
+        let j = self.jobs.get_mut(&key).ok_or(Error::Invalid)?;
         let complete = j.phase == Phase::Published
             && j.state == ActionState::Started
             && j.output.as_ref() == Some(&j.manifest.expected);
@@ -563,38 +921,42 @@ impl Trust {
                 .ok_or(Error::Stale)?;
             j.delivery = None;
         }
-        let follow_up = j.state == ActionState::Review
+        let audited_late_receive = j.state == ActionState::Cancelled
+            && j.phase == Phase::Quarantined
             && j.finding == Some(Error::Partial)
-            && j.receipts_changed();
+            && j.sent.is_none()
+            && j.late > 0
+            && j.receipts_changed()
+            && j.link.as_ref().is_some_and(|link| {
+                link.claimed
+                    && link.disposition == Disposition::Accepted
+                    && link.abandonment.is_some()
+            });
+        let follow_up = audited_late_receive
+            || (j.state == ActionState::Review
+                && ((j.finding == Some(Error::Partial) && j.receipts_changed())
+                    || (j.link.is_some() && j.sent.is_some() && j.finding.is_some())));
         if j.state != ActionState::Checking && !follow_up {
             return Err(Error::Stale);
         }
-        let actual = self
-            .effects
-            .iter()
-            .filter(|e| e.key == w.key)
-            .map(|e| e.kind);
-        let not_run = w.effects.is_empty() && w.accepted == Some(false);
-        let measured = w.used.filter(|used| {
-            actual.eq(w.effects.iter().copied())
-                && (not_run || !w.effects.is_empty() && w.accepted == Some(true))
-                && w.received == j.received
-                && w.late == j.late
-                && j.receipts() == Some(used.read_bytes)
+        let measured = measured.filter(|used| {
+            j.receipts() == Some(used.read_bytes)
                 && used.remaining(j.metered).is_ok()
                 && used.remaining(j.charged()).is_ok()
         });
-        // Updating the accounting witness is not a new action or a human
-        // adjustment. Stay in Review and retain the original partial finding.
+        // 후속 정산은 상태와 기존 판정을 유지하고 누적 사용량만 기록한다.
         if follow_up {
-            j.settlements.push(measured.ok_or(Error::Unknown)?);
-            return Err(Error::Partial);
+            let used = measured.ok_or(Error::Unknown)?;
+            if j.settlements.last() != Some(&used) {
+                j.settlements.push(used);
+            }
+            return Err(j.finding.unwrap_or(Error::Unknown));
         }
         let (event, finding) = if let Some(used) = measured {
             // A quota violation is itself evidence, not a missing measurement.
             let within_limit = j.reservation.remaining(used).is_ok();
             j.settlements.push(used);
-            if within_limit && (complete || not_run) {
+            if within_limit && (not_run || complete && (j.link.is_none() || j.sent.is_some())) {
                 let event = if not_run {
                     ActionEvent::NonExecutionProven
                 } else {
@@ -610,7 +972,7 @@ impl Trust {
         };
         j.state = j.state.apply(event).expect("checking");
         j.finding = Some(finding);
-        self.quarantine(w.key);
+        self.quarantine(key);
         Err(finding)
     }
     fn eligible(&self, m: &Manifest) -> Result<(), Error> {
@@ -688,7 +1050,8 @@ impl Trust {
         self.remaining_budget()?.remaining(reservation)?;
         if self.jobs.values().any(|j| {
             j.manifest.build == m.build
-                && !matches!(j.state, ActionState::Verified | ActionState::Cancelled)
+                && (j.link.is_some()
+                    || !matches!(j.state, ActionState::Verified | ActionState::Cancelled))
         }) {
             return Err(Error::Unavailable);
         }
@@ -704,6 +1067,7 @@ impl Trust {
         self.jobs.insert(
             key,
             Job {
+                link: None,
                 manifest: m.clone(),
                 reservation,
                 generation: self.generation,
@@ -732,6 +1096,13 @@ impl Trust {
 
     fn check(&self, key: u64, phase: Phase) -> Result<&Job, Error> {
         let job = self.jobs.get(&key).ok_or(Error::Denied)?;
+        if job
+            .link
+            .as_ref()
+            .is_some_and(|link| link.disposition != Disposition::Accepted)
+        {
+            return Err(Error::Denied);
+        }
         if job.generation != self.generation || job.phase != phase {
             return Err(Error::Stale);
         }
@@ -795,6 +1166,7 @@ impl Trust {
             || self.replica != self.snapshot()
             || observation != Some(j.manifest.expected.as_slice())
             || j.finding.is_some()
+            || j.link.is_some()
             || !matches!(j.state, ActionState::Prepared | ActionState::Cancelled)
         {
             return Err(Error::Denied);
@@ -812,8 +1184,52 @@ impl Trust {
 
     /// Human adjustment only. Closing an action does not itself close the goal.
     pub fn abandon(&mut self, key: u64, close_goal: bool) -> Result<(), Error> {
+        self.abandon_inner(key, close_goal, None)
+    }
+
+    pub fn abandon_audited(&mut self, key: u64, audit: Abandonment) -> Result<(), Error> {
+        if [audit.operator, audit.rationale, audit.residual_risk].contains(&0) {
+            return Err(Error::Invalid);
+        }
+        self.abandon_inner(key, false, Some(audit))
+    }
+
+    fn abandon_inner(
+        &mut self,
+        key: u64,
+        close_goal: bool,
+        audit: Option<Abandonment>,
+    ) -> Result<(), Error> {
         let j = self.jobs.get_mut(&key).ok_or(Error::Invalid)?;
-        if j.finding != Some(Error::Partial) || j.receipts_changed() || j.goal != GoalState::Held {
+        let needs_audit = j.state == ActionState::Review
+            && j.link
+                .as_ref()
+                .is_some_and(|link| link.claimed && link.disposition == Disposition::Accepted);
+        if needs_audit != audit.is_some() {
+            return Err(Error::Denied);
+        }
+        let reconciled = match j.link.as_ref().map(|link| link.disposition) {
+            Some(Disposition::Abandoned(_)) => {
+                close_goal && j.state == ActionState::Cancelled && j.pending() == Budget::default()
+            }
+            // 이동 인수는 유지하고 후속 수신만 포기한다.
+            Some(Disposition::Accepted) => {
+                j.sent.is_none()
+                    && j.finding == Some(Error::Partial)
+                    && j.phase == Phase::Quarantined
+                    && (j.state == ActionState::Review
+                        || (close_goal && j.state == ActionState::Cancelled))
+                    && !j.settlements.is_empty()
+                    && j.pending() == Budget::default()
+                    && self
+                        .effects
+                        .iter()
+                        .any(|e| e.key == key && e.kind == Effect::Receive)
+            }
+            Some(_) => false,
+            None => j.finding == Some(Error::Partial),
+        };
+        if !reconciled || j.receipts_changed() || j.goal != GoalState::Held {
             return Err(Error::Denied);
         }
         if j.state == ActionState::Review {
@@ -832,6 +1248,9 @@ impl Trust {
             };
             j.goal = end;
         }
+        if let (Some(link), Some(audit)) = (&mut j.link, audit) {
+            link.abandonment = Some(audit);
+        }
         Ok(())
     }
     pub fn received(&self, key: u64) -> usize {
@@ -847,7 +1266,7 @@ impl Trust {
             job.permit = None;
             job.delivery = None;
             job.child = false;
-            if job.state == ActionState::Prepared {
+            if job.state == ActionState::Prepared && job.link.is_none() {
                 job.reservation = Budget::default();
             }
             job.state = job
