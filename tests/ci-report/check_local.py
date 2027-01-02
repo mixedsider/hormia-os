@@ -50,8 +50,8 @@ class Local(unittest.TestCase):
         self.assertEqual(len(results.keys() - catalog.keys()), 0, "Unregistered test names")
         self.assertEqual(len(catalog.keys() - results.keys()), 0, "Unobserved catalog entries")
         self.assertTrue(all(status == "passed" for status in results.values()))
-        self.assertIn("등록 시험 통과 273건", body)
-        self.assertIn("| Rust | 266 | 0 | 0 | 0 | 0 |", body)
+        self.assertIn("등록 시험 통과 298건", body)
+        self.assertIn("| Rust | 291 | 0 | 0 | 0 | 0 |", body)
         self.assertIn("| 하네스 | 7 | 0 | 0 | 0 | 0 |", body)
         print(report.advisory(results).split("<details>", 1)[0].strip())
 
@@ -73,7 +73,7 @@ class Local(unittest.TestCase):
                                    ("rust", "schedule_backoff"): "ignored",
                                    ("rust", "unknown_case"): "passed"})
         self.assertIn("| 시험 | 실패 |", body)
-        self.assertIn("| Rust | 1 | 1 | 1 | 264 | 1 |", body)
+        self.assertIn("| Rust | 1 | 1 | 1 | 289 | 1 |", body)
         for private in ("unknown_case", "private", "@"):
             self.assertNotIn(private, body)
 

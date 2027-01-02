@@ -1,13 +1,16 @@
 //! Synthetic Phase 1 orchestration; no external effects.
 
+use crate::adapters::phase2::{Stage, World};
 use crate::adapters::{
     EffectCheck, FinalCheck, ModelCheck, ModelReply, MoveSpec, ProbeUsage, RemovalCheck,
     SyntheticComparison, SyntheticIntervention, SyntheticPurposeLedger,
 };
+use crate::broker::{Body, Broker, Control, Disposition, Finding, Handoff};
+use crate::capability::{ReceiverAudit, Trust};
 use crate::cognition::{kernel, memory, motivation};
 use crate::domain::{
     ActionEvent, ActionState, Budget, ControlState, Delivery, Error, Fact, GoalChange, GoalEvent,
-    GoalState, Instant, ObservationKey,
+    GoalState, HeldClosure, Instant, ObservationKey,
 };
 use std::collections::BTreeMap;
 
@@ -39,6 +42,7 @@ pub struct Cycle {
     emergency_count: u64,
     stopped: bool,
     control_unknown: bool,
+    restart_cut: Option<Instant>,
     control_epoch: u64,
     boot_id: Option<u64>,
     observations: memory::ObservationLedger,
@@ -47,6 +51,7 @@ pub struct Cycle {
     required_block_seq: Option<memory::BlockSeq>,
     goals: Vec<(kernel::Outcome, kernel::Goal)>,
     moves: BTreeMap<u64, PlannedMove>,
+    tasks: BTreeMap<u64, BoundTask>,
     experiences: BTreeMap<u64, memory::RecordRef>,
     pending_corrections: BTreeMap<u64, memory::ObservationInput>,
     memory_records: BTreeMap<memory::RecordRef, memory::MemoryRecord>,
@@ -63,6 +68,16 @@ struct PlannedMove {
     start_basis: Option<[ObservationKey; 3]>,
     benefit: Option<GoalState>,
     attempts: u8,
+    held_attempt: Option<u8>,
+    // 임시 보정과 달리 작업 개시(시도, 출처, 순번, 시각)는 복원 뒤에도 보존한다.
+    observed_work_start: Option<(u8, u64, u64, Instant)>,
+    clock_source: Option<u64>,
+    cutoff_sequence: Option<u64>,
+    calibrated_at: Option<Instant>,
+    calibration_utc_ms: Option<u64>,
+    deadline_utc_ms: Option<u64>,
+    calibration_epoch: Option<u64>,
+    calibration_attempt: Option<u8>,
     retry_eligible: Option<Instant>,
     partial: bool,
     split_copy: bool,
@@ -86,6 +101,224 @@ struct Failed {
 
 pub struct CycleCheckpoint(Box<Cycle>);
 
+#[derive(Clone, PartialEq, Eq)]
+struct BoundTask {
+    pin: Handoff,
+    body: Body,
+    attempt: u8,
+    history: Vec<TaskAudit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskAudit {
+    pub spec: MoveSpec,
+    pub body: Body,
+    pub attempt: u8,
+    pub grant_id: u64,
+    pub retry_count: u64,
+    pub started_at: Instant,
+    pub deadline: Instant,
+    pub copy: Option<(Instant, Option<Instant>)>,
+    pub removal: Option<(Instant, Option<Instant>)>,
+    pub receipt_state: ActionState,
+    pub finding: Finding,
+    pub used: Budget,
+    pub pending: Budget,
+    pub settled: bool,
+    pub receiver: ReceiverAudit,
+    pub action: ActionState,
+    pub confirmed_at: Option<Instant>,
+    pub closure: Option<HeldClosure>,
+}
+
+impl TaskAudit {
+    fn confirm(&self, world: &World, now: Instant) -> Option<Instant> {
+        let start = self.started_at;
+        let seen = world.observe();
+        let trace = [Stage::Copy, Stage::Remove].map(|stage| {
+            world
+                .timing(self.spec.key, self.grant_id, stage)
+                .map(|t| (t.call, t.durable))
+        });
+        if trace != [self.copy, self.removal]
+            || !world.matches(self.body)
+            || !seen.protected_unchanged
+            || seen.destination != Some(self.body.item)
+            || self.deadline.boot_id != start.boot_id
+        {
+            return None;
+        }
+        let durable = |(call, at): (Instant, Option<Instant>)| {
+            at.filter(|t| {
+                call.boot_id == start.boot_id
+                    && t.boot_id == start.boot_id
+                    && start.ms <= call.ms
+                    && call.ms <= t.ms
+                    // 같은 부팅에서만 현재 시각을 상한으로 쓴다.
+                    && (now.boot_id > start.boot_id || t.ms <= now.ms)
+                    && t.ms < self.deadline.ms
+            })
+        };
+        let copy = durable(self.copy?)?;
+        match (self.finding, self.receipt_state, self.receiver.disposition) {
+            (
+                Finding::Partial,
+                ActionState::Review,
+                Disposition::Held(Error::Partial) | Disposition::Abandoned(_),
+            ) if self.removal.is_none() && seen.source == Some(self.body.item) => Some(copy),
+            (Finding::Verified, ActionState::Verified, Disposition::Accepted)
+                if self.settled && seen.source.is_none() =>
+            {
+                let removal = self.removal?;
+                durable(removal).filter(|t| copy.ms <= removal.0.ms && copy.ms < t.ms)
+            }
+            _ => None,
+        }
+    }
+
+    fn check_replay(
+        &self,
+        previous: Option<&Self>,
+        restored: bool,
+        goal: Option<GoalState>,
+    ) -> Result<bool, Error> {
+        if self.confirmed_at.is_none()
+            && (restored || previous.is_some_and(|old| old.confirmed_at.is_some()))
+        {
+            return Err(Error::Unknown);
+        }
+        if previous == Some(self) {
+            return Ok(true);
+        }
+        if goal == Some(GoalState::Satisfied)
+            && let Some(old) = previous
+            && old.succeeded()
+        {
+            // 재시작에 따른 격리와 보류만 대조한다.
+            let mut expected = old.clone();
+            expected.receiver.quarantined = true;
+            expected.receiver.goal = GoalState::Held;
+            return Ok(self == &expected);
+        }
+        Ok(false)
+    }
+
+    fn succeeded(&self) -> bool {
+        let r = &self.receiver;
+        self.confirmed_at.is_some()
+            && self.action == ActionState::Verified
+            && self.settled
+            && r.disposition == Disposition::Accepted
+            && r.action == ActionState::Verified
+            && r.delivery_witnessed
+            && !r.quarantined
+            && r.finding.is_none()
+            && r.goal == GoalState::Active
+            && r.fresh
+            && r.pending == Budget::default()
+    }
+
+    fn cancelled(&self) -> bool {
+        let r = &self.receiver;
+        self.confirmed_at.is_some()
+            && self.settled
+            && r.action == ActionState::Cancelled
+            && r.quarantined
+            && matches!(r.goal, GoalState::Held | GoalState::Dropped)
+            && r.fresh
+            && r.pending == Budget::default()
+            && match r.disposition {
+                Disposition::Abandoned(_) => r.received == 0 && r.late == 0 && r.finding.is_none(),
+                Disposition::Accepted => {
+                    r.finding == Some(Error::Partial) && r.abandonment.is_some()
+                }
+                _ => false,
+            }
+    }
+}
+
+// 신뢰된 합성 조립부가 독립 시계와 추가 전용 작업 개시 원장을 동기로 주입한다.
+// 시계 장애나 불완전한 원장은 Err이며, None은 완전한 개시 전 단면만 뜻한다.
+pub struct SyntheticWorkEdge {
+    pub spec: MoveSpec,
+    pub outcome: motivation::OutcomeKey,
+    pub goal_id: u64,
+    pub attempt: u8,
+    pub deadline: Instant,
+    pub source_id: u64,
+    pub sequence: u64,
+    pub local: Instant,
+    pub absolute_ms: u64,
+    pub uncertainty_ms: u64,
+    pub valid_until: Instant,
+    pub work_started_at: Option<Instant>,
+}
+
+impl PlannedMove {
+    fn clear_calibration(&mut self) {
+        self.clock_source = None;
+        self.cutoff_sequence = None;
+        self.calibrated_at = None;
+        self.calibration_utc_ms = None;
+        self.deadline_utc_ms = None;
+        self.calibration_epoch = None;
+        self.calibration_attempt = None;
+    }
+}
+
+impl SyntheticWorkEdge {
+    fn boot_origin(
+        &self,
+        action: &PlannedMove,
+        outcome: motivation::OutcomeKey,
+        deadline: Instant,
+    ) -> Result<u64, Error> {
+        if self.spec != action.spec
+            || self.outcome != outcome
+            || self.goal_id != action.goal_id
+            || self.attempt != action.attempts
+            || self.deadline != deadline
+            || self.source_id == 0
+            || self.sequence == 0
+            || self.uncertainty_ms != 0
+            || self
+                .work_started_at
+                .is_some_and(|at| at.boot_id != self.local.boot_id || at.ms > self.local.ms)
+            || self.valid_until.boot_id != self.local.boot_id
+            || self.valid_until.ms <= self.local.ms
+        {
+            return Err(Error::Stale);
+        }
+        self.absolute_ms
+            .checked_sub(self.local.ms)
+            .ok_or(Error::Stale)
+    }
+
+    fn check_endpoint(
+        &self,
+        action: &PlannedMove,
+        outcome: motivation::OutcomeKey,
+        deadline: Instant,
+        now: Instant,
+        preceding: u64,
+    ) -> Result<(), Error> {
+        let origin = self.boot_origin(action, outcome, deadline)?;
+        // 부팅별 원점은 각자 계산하고 UTC에서만 선후를 대조한다.
+        if self.local != now
+            || now.boot_id == deadline.boot_id
+            || Some(self.source_id) != action.clock_source
+            || self.sequence <= preceding
+            || Some(self.absolute_ms) != action.deadline_utc_ms
+            || action
+                .calibration_utc_ms
+                .is_none_or(|prior| origin <= prior)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DeferredCandidate {
     tracker: motivation::DeferralTracker,
@@ -95,6 +328,69 @@ struct DeferredCandidate {
 }
 
 impl Cycle {
+    pub fn bind_task(
+        &mut self,
+        key: u64,
+        body: Body,
+        broker: &Broker,
+        control: &Control,
+        world: &World,
+        trust: &mut Trust,
+    ) -> Result<(), Error> {
+        if self.stopped {
+            return Err(Error::Stopped);
+        }
+        if self.control_unknown {
+            return Err(Error::Unknown);
+        }
+        let action = self.moves.get(&key).ok_or(Error::Invalid)?;
+        let source = self
+            .completed
+            .get(&self.eval_id(action.spec.evaluation_id))
+            .ok_or(Error::Invalid)?;
+        let outcome = source.request.outcome;
+        if action.state != ActionState::Prepared
+            || action.spec.key != key
+            || source.control_epoch != self.control_epoch
+            || source.decision.goal.id != action.goal_id
+            || self.goal_state(action.goal_id) != Some(GoalState::Active)
+            || body.task.goal_id != action.goal_id
+            || body.task.purpose_id != outcome.purpose_id
+            || body.task.task_id == 0
+            || body.source != outcome.target
+            || body.source.id != action.spec.from
+            || body.destination.id != action.spec.to
+            || body.item != action.spec.item
+        {
+            return Err(Error::Denied);
+        }
+        let attempt = action.attempts.checked_add(1).ok_or(Error::Invalid)?;
+        let std::collections::btree_map::Entry::Vacant(slot) = self.tasks.entry(key) else {
+            return Err(Error::KeyConflict);
+        };
+        let pin = broker.task_pin(control, world, key, body)?;
+        trust.claim_task(key, &pin)?;
+        slot.insert(BoundTask {
+            pin,
+            body,
+            attempt,
+            history: Vec::new(),
+        });
+        Ok(())
+    }
+
+    pub fn task_history(&self, key: u64) -> &[TaskAudit] {
+        self.tasks
+            .get(&key)
+            .map_or(&[], |task| task.history.as_slice())
+    }
+
+    fn task_blocks(&self, goal_id: u64) -> bool {
+        self.tasks.values().any(|task| {
+            task.body.task.goal_id == goal_id
+                && !task.history.last().is_some_and(TaskAudit::succeeded)
+        })
+    }
     pub fn register_discovery_outcome(
         &mut self,
         key: motivation::OutcomeKey,
@@ -166,6 +462,9 @@ impl Cycle {
         read_permitted: bool,
         read: impl FnOnce(MoveSpec) -> Result<EffectCheck, Error>,
     ) -> Result<ActionState, Error> {
+        if self.tasks.contains_key(&key) {
+            return Err(Error::Denied);
+        }
         self.accept_block_head(blocks)?;
         if !read_permitted {
             return Err(Error::Denied);
@@ -264,6 +563,66 @@ impl Cycle {
         CycleCheckpoint(Box::new(self.clone()))
     }
 
+    /// 같은 부팅의 `hormia_os::cycle::CycleCheckpoint`를 독립 사본과 대조해 중지 상태로 복구한다.
+    pub fn restart_synthetic(
+        image: crate::cycle::CycleCheckpoint,
+        independent: &crate::cycle::CycleCheckpoint,
+        now: Instant,
+        blocks: &memory::BlockSnapshot,
+    ) -> Result<Self, Error> {
+        if image.0 != independent.0 {
+            return Err(Error::Unknown);
+        }
+        let mut recovered = *image.0;
+        // 단조 시각은 같은 부팅에서 이미 발생한 사건끼리만 대조한다.
+        let future = |at: Instant| at.boot_id == now.boot_id && at.ms > now.ms;
+        if recovered.boot_id != Some(now.boot_id)
+            || recovered.restart_cut.is_some_and(future)
+            || recovered.moves.values().any(|action| {
+                action.started_at.is_some_and(future)
+                    || action.verified_at.is_some_and(future)
+                    || action.calibrated_at.is_some_and(future)
+                    || action
+                        .observed_work_start
+                        .is_some_and(|(.., at)| future(at))
+            })
+            || recovered.completed.values().any(|e| future(e.request.now))
+            || recovered.failed.values().any(|e| future(e.request.now))
+            || recovered
+                .observations
+                .entries
+                .values()
+                .any(|body| body.observed_at.boot_id == now.boot_id && body.observed_at.ms > now.ms)
+        {
+            return Err(Error::Invalid);
+        }
+        // 같은 부팅의 재시작은 원래 기한을 쓰며 부팅 간 대응을 승계하지 않는다.
+        for action in recovered.moves.values_mut() {
+            action.clear_calibration();
+        }
+        recovered.accept_block_head(blocks)?;
+        recovered.control_epoch = recovered
+            .control_epoch
+            .checked_add(1)
+            .ok_or(Error::Invalid)?;
+        // 기한과 예약을 보존하고 명시적 제어 복구 전에는 실행하지 않는다.
+        recovered.stopped = true;
+        recovered.restart_cut = Some(now);
+        for action in recovered.moves.values_mut() {
+            if let Some(cancelled) = action.state.apply(ActionEvent::CancelledBeforeStart) {
+                action.state = cancelled;
+            }
+            recovered.control_unknown |= matches!(
+                action.state,
+                ActionState::Started
+                    | ActionState::Checking
+                    | ActionState::Review
+                    | ActionState::NotRun
+            );
+        }
+        Ok(recovered)
+    }
+
     /// In-memory reboot fixture; the independent witness never comes from the image being restored.
     pub fn restore_synthetic(
         image: CycleCheckpoint,
@@ -281,11 +640,42 @@ impl Cycle {
         }
         recovered.accept_block_head(blocks)?;
         recovered.boot_id = Some(new_boot);
+        recovered.restart_cut = None;
         recovered.control_epoch = recovered
             .control_epoch
             .checked_add(1)
             .ok_or(Error::Invalid)?;
+        // 부팅 간 시각 대응이 없으면 이동 검증은 유지하고 미판정 목표만 보류한다.
+        // 준비 취소나 목표 보류 전에 원래 활성 상태와 단 한 번의 재부팅을 대조한다.
+        let bindings: Vec<_> = recovered
+            .moves
+            .iter()
+            .filter_map(|(&key, action)| action.calibration_epoch.map(|epoch| (key, epoch)))
+            .collect();
+        if !bindings.is_empty() {
+            for (key, epoch) in bindings {
+                if recovered.stopped
+                    || recovered.control_unknown
+                    || epoch.checked_add(1) != Some(recovered.control_epoch)
+                    || recovered
+                        .synthetic_window_plan(key, blocks, GoalState::Active)
+                        .is_err()
+                {
+                    recovered
+                        .moves
+                        .get_mut(&key)
+                        .ok_or(Error::Invalid)?
+                        .clear_calibration();
+                }
+            }
+            // 복원 인자의 실행 상태는 독립적인 재개 절차를 대신하지 않는다.
+            recovered.stopped = true;
+        }
+        let mut unassessed_goals = Vec::new();
         for persisted in recovered.moves.values_mut() {
+            if persisted.state == ActionState::Verified && persisted.benefit.is_none() {
+                unassessed_goals.push(persisted.goal_id);
+            }
             if let Some(cancelled) = persisted.state.apply(ActionEvent::CancelledBeforeStart) {
                 persisted.state = cancelled;
             }
@@ -297,6 +687,15 @@ impl Cycle {
                     | ActionState::NotRun
             ) {
                 recovered.control_unknown = true;
+            }
+        }
+        for id in unassessed_goals {
+            if let Some(&(outcome, _)) = recovered
+                .goals
+                .iter()
+                .find(|(_, goal)| goal.id == id && goal.state == GoalState::Active)
+            {
+                recovered.hold_active(outcome)?;
             }
         }
         let _ = recovered.check_control(state);
@@ -338,6 +737,7 @@ impl Cycle {
             emergency_count: 0,
             stopped: false,
             control_unknown: false,
+            restart_cut: None,
             control_epoch: 0,
             boot_id: None,
             observations: memory::ObservationLedger::default(),
@@ -346,6 +746,7 @@ impl Cycle {
             required_block_seq: None,
             goals: Vec::new(),
             moves: BTreeMap::new(),
+            tasks: BTreeMap::new(),
             experiences: BTreeMap::new(),
             pending_corrections: BTreeMap::new(),
             memory_records: BTreeMap::new(),
@@ -669,7 +1070,9 @@ impl Cycle {
         {
             Err(Error::Budget) => {
                 self.check_control(control())?;
-                self.hold_active(request.outcome)?;
+                if !self.has_live_reserved_move(&request) {
+                    self.hold_active(request.outcome)?;
+                }
                 return Err(Error::Budget);
             }
             other => other?,
@@ -687,6 +1090,44 @@ impl Cycle {
             );
         }
         result
+    }
+
+    // 신규 평가 거부와 기존 이동의 실행 예약을 구분한다.
+    fn has_live_reserved_move(&self, request: &Request) -> bool {
+        let reserved = &self.budget.pending_reserved;
+        self.moves.values().any(|action| {
+            let (ActionState::Checking, Some(start), Some(basis)) =
+                (action.state, action.started_at, action.start_basis)
+            else {
+                return false;
+            };
+            let id = self.eval_id(action.spec.evaluation_id);
+            let (Some(prior), Some(entry)) = (self.completed.get(&id), self.entries.get(&id))
+            else {
+                return false;
+            };
+            prior.request.outcome == request.outcome
+                && prior.request.evaluation_id != request.evaluation_id
+                && entry.outcome_key == Some(self.key)
+                && entry.priority == prior.request.priority
+                && prior.decision.goal.id == action.goal_id
+                && self.goal_state(action.goal_id) == Some(GoalState::Active)
+                && self.block_head.as_ref() == Some(&prior.blocks)
+                && prior.control_epoch == self.control_epoch
+                && start.boot_id == request.now.boot_id
+                && start.ms <= request.now.ms
+                && reserved.read_bytes >= action.spec.item.bytes
+                && reserved.write_bytes >= action.spec.item.bytes
+                && prior
+                    .decision
+                    .evidence
+                    .iter()
+                    .copied()
+                    .chain(basis)
+                    .all(|key| {
+                        self.basis_live(key) && !self.observations.quarantined.contains(&key.into())
+                    })
+        })
     }
 
     fn begin_bound_evaluation(
@@ -781,6 +1222,7 @@ impl Cycle {
         }
         let deliveries = deliveries?;
         let goal = kernel::merge_goal(request.outcome, &self.goals, request.proposed_goal)?;
+        let effect = self.goal_effect(goal.id);
         let mut decision = kernel::assess(&kernel::Case {
             outcome: request.outcome,
             goal,
@@ -798,7 +1240,7 @@ impl Cycle {
             } else {
                 Err(Error::Denied)
             },
-            effect: self.goal_effect(goal.id),
+            effect,
             now: Some(request.now),
             required: request.threshold,
             observations: &deliveries,
@@ -812,6 +1254,21 @@ impl Cycle {
             decision.goal.state = match change {
                 GoalChange::Direct(state) | GoalChange::AtomicViaActive { end: state, .. } => state,
             };
+            let delayed = goal.state == GoalState::Active
+                && decision.goal.state == GoalState::Held
+                && effect == kernel::Effect::Unknown
+                && decision.reason == Some(Error::Unknown);
+            if delayed || goal.state == GoalState::Held {
+                // 보류를 일으킨 이동 시도만 기록하고 해제 시 지운다.
+                for action in self.moves.values_mut().filter(|m| m.goal_id == goal.id) {
+                    action.held_attempt = (delayed
+                        && action.state == ActionState::Checking
+                        && action.started_at.is_some_and(|start| {
+                            start.boot_id == request.now.boot_id && start.ms <= request.now.ms
+                        }))
+                    .then_some(action.attempts);
+                }
+            }
             if let Some((_, stored)) = self
                 .goals
                 .iter_mut()
@@ -1122,6 +1579,15 @@ impl Cycle {
                 start_basis: None,
                 benefit: None,
                 attempts: 0,
+                held_attempt: None,
+                observed_work_start: None,
+                clock_source: None,
+                cutoff_sequence: None,
+                calibrated_at: None,
+                calibration_utc_ms: None,
+                deadline_utc_ms: None,
+                calibration_epoch: None,
+                calibration_attempt: None,
                 retry_eligible: None,
                 partial: false,
                 split_copy: false,
@@ -1276,6 +1742,7 @@ impl Cycle {
         active.started_at = Some(sample.now);
         active.start_basis = Some(actual_deliveries.map(|d| d.body.key));
         active.attempts += 1;
+        active.held_attempt = None;
         active.split_copy = false;
         active.removal_attempted = false;
         // Tool replies never settle effect usage or prove physical effects.
@@ -1526,12 +1993,64 @@ impl Cycle {
         })
     }
 
+    // 같은 부팅에서 중개기가 별도로 허가한 독립 읽기만 받는다.
+    pub fn reconcile_after_restart(
+        &mut self,
+        key: u64,
+        now: Instant,
+        blocks: &memory::BlockSnapshot,
+        read: impl FnOnce(MoveSpec) -> Result<EffectCheck, Error>,
+    ) -> Result<ActionState, Error> {
+        let stale = |at: Instant| at.boot_id != now.boot_id || at.ms > now.ms;
+        if self.boot_id != Some(now.boot_id) || self.restart_cut.is_none_or(stale) {
+            return Err(Error::Stale);
+        }
+        if !self.stopped || !self.control_unknown {
+            return Err(Error::Unknown);
+        }
+        if self.tasks.contains_key(&key) {
+            return Err(Error::Denied);
+        }
+        if self.block_head.as_ref() != Some(blocks) {
+            return Err(Error::Stale);
+        }
+        self.accept_block_head(blocks)?;
+        let action = *self.moves.get(&key).ok_or(Error::Invalid)?;
+        let started = action.started_at.ok_or(Error::Stale)?;
+        if stale(started) || action.verified_at.is_some_and(stale) {
+            return Err(Error::Stale);
+        }
+        match action.state {
+            ActionState::Verified => return Ok(action.state),
+            ActionState::Checking => {}
+            _ => return Err(Error::Unknown),
+        }
+        let id = self.eval_id(action.spec.evaluation_id);
+        let request = self.completed.get(&id).ok_or(Error::Invalid)?.request;
+        let cost = Budget {
+            observations: 3,
+            ..Budget::default()
+        };
+        // Running은 읽기 예산에만 쓰며 중지 상태는 유지한다.
+        self.reserve_read(request, ControlState::Running, cost)?;
+        let check = read(action.spec);
+        self.settle_read(id, cost, check.is_ok())?;
+        let proof = check?;
+        if proof.observed_at != now {
+            return Err(Error::Stale);
+        }
+        self.consume_move_check(key, &action, started, &request, Some(proof), true)
+    }
+
     pub fn reconcile_move(
         &mut self,
         key: u64,
         mut control: impl FnMut() -> ControlState,
         read: impl FnOnce(MoveSpec) -> Result<EffectCheck, Error>,
     ) -> Result<ActionState, Error> {
+        if self.tasks.contains_key(&key) {
+            return Err(Error::Denied);
+        }
         let state = control();
         self.check_control(state)?;
         let action = *self.moves.get(&key).ok_or(Error::Invalid)?;
@@ -1549,7 +2068,19 @@ impl Cycle {
         let check = read(action.spec);
         self.settle_read(id, cost, check.is_ok())?;
         self.check_control(control())?;
-        let observed = check.ok();
+        self.consume_move_check(key, &action, started, &request, check.ok(), false)
+    }
+
+    fn consume_move_check(
+        &mut self,
+        key: u64,
+        action: &PlannedMove,
+        started: Instant,
+        request: &Request,
+        observed: Option<EffectCheck>,
+        after_restart: bool,
+    ) -> Result<ActionState, Error> {
+        let id = self.eval_id(action.spec.evaluation_id);
         let partial = observed.as_ref().is_some_and(|seen| {
             seen.source == (action.spec.from, Some(action.spec.item))
                 && seen.destination == (action.spec.to, Some(action.spec.item))
@@ -1590,11 +2121,13 @@ impl Cycle {
                 && seen.removal_committed_at.is_none()
                 && seen.observed_at.boot_id == started.boot_id
                 && seen.observed_at.ms > started.ms
+                && (!after_restart || !action.partial)
         }) {
             self.settle_effect_measurement(id, action.spec, seen.measured_usage)?;
             let not_run = self.transition_move(key, ActionEvent::NonExecutionProven)?;
             let delay = motivation::compute_backoff_ms(u64::from(action.attempts), &self.config);
-            let earliest = (delay > 0)
+            // 재시작 대조에서 미실행이 확인돼도 재시도를 열지 않는다.
+            let earliest = (!after_restart && delay > 0)
                 .then(|| seen.observed_at.ms.checked_add(delay))
                 .flatten();
             if let Some(ms) =
@@ -1677,6 +2210,179 @@ impl Cycle {
         self.transition_move(key, ActionEvent::SameKeyRetryQualified)
     }
 
+    fn synthetic_window_plan(
+        &self,
+        key: u64,
+        blocks: &memory::BlockSnapshot,
+        required: GoalState,
+    ) -> Result<(PlannedMove, Request), Error> {
+        let action = *self.moves.get(&key).ok_or(Error::Invalid)?;
+        let evaluated = self
+            .completed
+            .get(&self.eval_id(action.spec.evaluation_id))
+            .ok_or(Error::Stale)?;
+        let request = evaluated.request;
+        if action.spec.key != key
+            || action.state != ActionState::Verified
+            || action.benefit.is_some()
+            || action.attempts == 0
+            || action
+                .observed_work_start
+                .is_some_and(|(attempt, ..)| attempt == action.attempts)
+            || action
+                .calibration_attempt
+                .is_some_and(|attempt| attempt != action.attempts)
+            || action.spec.evaluation_id != request.evaluation_id
+            || action.goal_id != evaluated.decision.goal.id
+            || !request.change_permitted
+            || evaluated.control_epoch != action.calibration_epoch.unwrap_or(self.control_epoch)
+            || &evaluated.blocks != blocks
+            || self.block_head.as_ref() != Some(blocks)
+            || !self.goals.iter().any(|(outcome, goal)| {
+                *outcome == request.outcome && goal.id == action.goal_id && goal.state == required
+            })
+        {
+            return Err(Error::Stale);
+        }
+        if self
+            .goals
+            .iter()
+            .any(|(_, goal)| self.goal_effect(goal.id) != kernel::Effect::NoChange)
+            || self.moves.values().any(|other| {
+                other.goal_id == action.goal_id
+                    && other.spec.key != key
+                    && (other
+                        .state
+                        .apply(ActionEvent::CancelledBeforeStart)
+                        .is_some()
+                        || (other.state == ActionState::Verified && other.benefit.is_none()))
+            })
+        {
+            return Err(Error::Stale);
+        }
+        let basis = action.start_basis.ok_or(Error::Stale)?;
+        if evaluated
+            .decision
+            .evidence
+            .iter()
+            .copied()
+            .chain(basis)
+            .any(|key| !self.basis_live(key) || self.observations.quarantined.contains(&key.into()))
+        {
+            return Err(Error::Stale);
+        }
+        Ok((action, request))
+    }
+
+    // 검증 뒤 한 번만 결합하며 독립 체크포인트가 기준점과 원래 기한을 함께 증명한다.
+    pub fn bind_synthetic_window(
+        &mut self,
+        key: u64,
+        blocks: &memory::BlockSnapshot,
+        mut control: impl FnMut() -> ControlState,
+        clock: impl FnOnce() -> Result<SyntheticWorkEdge, Error>,
+    ) -> Result<(), Error> {
+        self.check_control(control())?;
+        self.accept_block_head(blocks)?;
+        let (action, request) = self.synthetic_window_plan(key, blocks, GoalState::Active)?;
+        let deadline = request.outcome.deadline;
+        let started = action.started_at.ok_or(Error::Stale)?;
+        let verified = action.verified_at.ok_or(Error::Stale)?;
+        if action.calibration_epoch.is_some()
+            || self.boot_id != Some(deadline.boot_id)
+            || request.now.boot_id != deadline.boot_id
+            || started.boot_id != deadline.boot_id
+            || verified.boot_id != deadline.boot_id
+            || request.now.ms > started.ms
+            || started.ms > verified.ms
+            || verified.ms >= deadline.ms
+        {
+            return Err(Error::Stale);
+        }
+        let edge = clock()?;
+        self.check_control(control())?;
+        let origin = edge.boot_origin(&action, self.key, deadline)?;
+        if edge.local.boot_id != deadline.boot_id
+            || edge.work_started_at.is_some()
+            || edge.local.ms <= verified.ms
+            || edge.local.ms >= deadline.ms
+            || edge.valid_until.ms <= deadline.ms
+        {
+            return Err(Error::Stale);
+        }
+        let absolute_deadline = origin.checked_add(deadline.ms).ok_or(Error::Stale)?;
+        let plan = self.moves.get_mut(&key).ok_or(Error::Invalid)?;
+        plan.clock_source = Some(edge.source_id);
+        plan.cutoff_sequence = Some(edge.sequence);
+        plan.calibrated_at = Some(edge.local);
+        plan.calibration_utc_ms = Some(edge.absolute_ms);
+        plan.deadline_utc_ms = Some(absolute_deadline);
+        plan.calibration_epoch = Some(self.control_epoch);
+        plan.calibration_attempt = Some(action.attempts);
+        Ok(())
+    }
+
+    // 재부팅 한 번과 명시적 재개 한 번만 인정하며 실행권은 만들지 않는다.
+    pub fn assess_recovered_synthetic(
+        &mut self,
+        key: u64,
+        now: Instant,
+        blocks: &memory::BlockSnapshot,
+        mut control: impl FnMut() -> ControlState,
+        mut clock: impl FnMut() -> Result<SyntheticWorkEdge, Error>,
+        read: impl FnOnce() -> Result<[memory::ObservationInput; 2], Error>,
+    ) -> Result<GoalState, Error> {
+        self.check_control(control())?;
+        self.accept_block_head(blocks)?;
+        let (action, request) = self.synthetic_window_plan(key, blocks, GoalState::Held)?;
+        let deadline = request.outcome.deadline;
+        if self.boot_id != Some(now.boot_id)
+            || now.boot_id == deadline.boot_id
+            || action.calibration_attempt != Some(action.attempts)
+            || action
+                .calibration_epoch
+                .and_then(|epoch| epoch.checked_add(2))
+                != Some(self.control_epoch)
+        {
+            return Err(Error::Stale);
+        }
+        let record_cut = |cycle: &mut Self, edge: &SyntheticWorkEdge, preceding: u64| {
+            edge.check_endpoint(&action, cycle.key, deadline, now, preceding)?;
+            // 검증된 단면의 순번은 이후 판정이 실패해도 되돌리지 않는다.
+            let planned = cycle.moves.get_mut(&key).ok_or(Error::Invalid)?;
+            planned.cutoff_sequence = Some(edge.sequence);
+            if let Some(at) = edge.work_started_at {
+                planned.observed_work_start =
+                    Some((edge.attempt, edge.source_id, edge.sequence, at));
+                return Err(Error::Stale);
+            }
+            Ok(())
+        };
+        let cutoff = action.cutoff_sequence.ok_or(Error::Stale)?;
+        let before = clock()?;
+        record_cut(self, &before, cutoff)?;
+        let state = control();
+        self.check_control(state)?;
+        // 종료 단면의 실패를 읽기 실패로 바꾸지 않아 실측 비용을 보존한다.
+        let mut after = Err(Error::Stale);
+        let pair = self.measure_benefit_pair(&action, now, blocks, &mut control, state, || {
+            let samples = read();
+            after = clock();
+            samples
+        });
+        let closing = after.and_then(|edge| record_cut(self, &edge, before.sequence));
+        let pair = pair?;
+        closing?;
+        self.commit_measured_benefit(
+            key,
+            now,
+            blocks,
+            control,
+            (action.goal_id, request.threshold),
+            pair,
+        )
+    }
+
     pub fn assess_benefit(
         &mut self,
         key: u64,
@@ -1692,8 +2398,11 @@ impl Cycle {
         let evaluated = self.completed.get(&id).ok_or(Error::Invalid)?;
         let request = evaluated.request;
         let goal_id = evaluated.decision.goal.id;
-        if now != request.outcome.deadline {
+        if self.boot_id != Some(now.boot_id) || now != request.outcome.deadline {
             return Err(Error::Stale);
+        }
+        if action.benefit.is_none() && self.task_blocks(goal_id) {
+            return Err(Error::Denied);
         }
         if let Some(result) = action.benefit {
             let same_basis = &evaluated.blocks == blocks;
@@ -1706,19 +2415,65 @@ impl Cycle {
             }
             return Ok(result);
         }
-        if self.goal_state(goal_id) != Some(GoalState::Active) {
+        let goal = self.goal_state(goal_id).ok_or(Error::Denied)?;
+        let reconciled_hold = goal == GoalState::Held
+            && action.goal_id == goal_id
+            && action.state == ActionState::Verified
+            && action.held_attempt == Some(action.attempts)
+            && self.boot_id == Some(now.boot_id)
+            && evaluated.control_epoch == self.control_epoch
+            && self.goal_effect(goal_id) == kernel::Effect::NoChange
+            && action.start_basis.is_some_and(|basis| {
+                evaluated
+                    .decision
+                    .evidence
+                    .iter()
+                    .copied()
+                    .chain(basis)
+                    .all(|key| {
+                        self.basis_live(key) && !self.observations.quarantined.contains(&key.into())
+                    })
+            });
+        if goal != GoalState::Active && !reconciled_hold {
             return Err(Error::Denied);
         }
         let (free, incoming, measured) =
             self.measure_verified(action, now, blocks, &mut control, state, read)?;
+        self.commit_measured_benefit(
+            key,
+            now,
+            blocks,
+            control,
+            (goal_id, request.threshold),
+            (free, incoming, measured),
+        )
+    }
+
+    fn commit_measured_benefit(
+        &mut self,
+        key: u64,
+        now: Instant,
+        blocks: &memory::BlockSnapshot,
+        mut control: impl FnMut() -> ControlState,
+        (goal_id, threshold): (u64, u64),
+        (free, incoming, measured): (u64, memory::ObservationLedger, memory::ObservationInput),
+    ) -> Result<GoalState, Error> {
         self.check_control(control())?;
-        let (event, new_state) = if free >= request.threshold {
-            (GoalEvent::VerifiedCriteriaMet, GoalState::Satisfied)
-        } else {
-            (GoalEvent::Blocked, GoalState::Held)
-        };
-        self.transition_goal(goal_id, event)?;
-        self.moves.get_mut(&key).ok_or(Error::Invalid)?.benefit = Some(new_state);
+        let reconciled_hold = self.goal_state(goal_id) == Some(GoalState::Held);
+        if free >= threshold {
+            let event = if reconciled_hold {
+                GoalEvent::CloseHeld(crate::domain::HeldClosure::ReconciledVerifiedSuccess)
+            } else {
+                GoalEvent::VerifiedCriteriaMet
+            };
+            self.transition_goal(goal_id, event)?;
+        } else if !reconciled_hold {
+            self.transition_goal(goal_id, GoalEvent::Blocked)?;
+        }
+        let new_state = self.goal_state(goal_id).ok_or(Error::Invalid)?;
+        let action = self.moves.get_mut(&key).ok_or(Error::Invalid)?;
+        action.benefit = Some(new_state);
+        action.clear_calibration();
         self.observations = incoming;
         if new_state == GoalState::Held && self.experiences.contains_key(&key) {
             self.pending_corrections.insert(key, measured);
@@ -1784,8 +2539,21 @@ impl Cycle {
         key: u64,
         now: Instant,
         blocks: &memory::BlockSnapshot,
+        control: impl FnMut() -> ControlState,
+        read: impl FnOnce() -> Result<[memory::ObservationInput; 2], Error>,
+    ) -> Result<memory::RecordRef, Error> {
+        self.record_experience_with_store(key, now, blocks, control, read, |_, _| Ok(()))
+    }
+
+    /// 합성 저장은 재진입 없이 두 기록을 원자적으로 확정하며 오류 시 둘 다 남기지 않는다.
+    pub fn record_experience_with_store(
+        &mut self,
+        key: u64,
+        now: Instant,
+        blocks: &memory::BlockSnapshot,
         mut control: impl FnMut() -> ControlState,
         read: impl FnOnce() -> Result<[memory::ObservationInput; 2], Error>,
+        store: impl FnOnce(&memory::MemoryRecord, &memory::MemoryRecord) -> Result<(), Error>,
     ) -> Result<memory::RecordRef, Error> {
         let state = control();
         self.check_control(state)?;
@@ -1796,7 +2564,9 @@ impl Cycle {
             .ok_or(Error::Invalid)?;
         let goal_id = evaluated.decision.goal.id;
         let request = evaluated.request;
-        if action.benefit.is_some()
+        if self.boot_id != Some(now.boot_id)
+            || now.boot_id != request.outcome.deadline.boot_id
+            || action.benefit.is_some()
             || now.ms >= request.outcome.deadline.ms
             || &evaluated.blocks != blocks
         {
@@ -1840,7 +2610,10 @@ impl Cycle {
         let memory::TransitionOutcome::HypothesisCreated { record, .. } = result else {
             return Err(Error::Invalid);
         };
+        let observed = records.get(&observed_ref).ok_or(Error::Invalid)?;
         self.check_control(control())?;
+        // 저장 실패 시 실측 비용만 남기고 관찰과 기록은 공개하지 않는다.
+        store(observed, &record)?;
         records.insert(hypothesis_ref, record);
         self.memory_records = records;
         self.last_memory_id = observed_ref.memory_id.0;
@@ -2000,8 +2773,9 @@ impl Cycle {
         let verified = action.verified_at.ok_or(Error::Denied)?;
         let id = self.eval_id(action.spec.evaluation_id);
         let evaluated = self.completed.get(&id).ok_or(Error::Invalid)?;
-        let mut request = evaluated.request;
-        if action.state != ActionState::Verified
+        let request = evaluated.request;
+        if self.boot_id != Some(now.boot_id)
+            || action.state != ActionState::Verified
             || verified.boot_id != now.boot_id
             || verified.ms >= now.ms
             || request.outcome.deadline.boot_id != now.boot_id
@@ -2010,6 +2784,22 @@ impl Cycle {
         {
             return Err(Error::Stale);
         }
+        self.measure_benefit_pair(&action, now, blocks, control, state, read)
+    }
+
+    // 기한 대조만 경로별로 수행하고 예약·정산·표본 검증은 공유한다.
+    fn measure_benefit_pair(
+        &mut self,
+        action: &PlannedMove,
+        now: Instant,
+        blocks: &memory::BlockSnapshot,
+        control: &mut impl FnMut() -> ControlState,
+        state: ControlState,
+        read: impl FnOnce() -> Result<[memory::ObservationInput; 2], Error>,
+    ) -> Result<(u64, memory::ObservationLedger, memory::ObservationInput), Error> {
+        let id = self.eval_id(action.spec.evaluation_id);
+        let evaluated = self.completed.get(&id).ok_or(Error::Invalid)?;
+        let mut request = evaluated.request;
         let mut basis = evaluated.decision.evidence.clone();
         basis.extend(action.start_basis.ok_or(Error::Unknown)?);
         request.now = now;
@@ -2164,14 +2954,24 @@ impl Cycle {
             .iter_mut()
             .find_map(|(_, goal)| (goal.id == id).then_some(goal))
             .ok_or(Error::Invalid)?;
-        goal.state = match goal.state.apply(event).ok_or(Error::Invalid)? {
+        let change = goal.state.apply(event).ok_or(Error::Invalid)?;
+        if goal.state == GoalState::Held {
+            for action in self.moves.values_mut().filter(|m| m.goal_id == id) {
+                action.held_attempt = None;
+            }
+        }
+        goal.state = match change {
             GoalChange::Direct(state) | GoalChange::AtomicViaActive { end: state, .. } => state,
         };
         Ok(())
     }
 
     fn goal_effect(&self, goal_id: u64) -> kernel::Effect {
-        let mut effect = kernel::Effect::NoChange;
+        let mut effect = if self.task_blocks(goal_id) {
+            kernel::Effect::Unknown
+        } else {
+            kernel::Effect::NoChange
+        };
         for action in self
             .moves
             .values()
@@ -2206,7 +3006,11 @@ impl Cycle {
             return Err(reason);
         }
         self.accept_block_head(blocks)?;
-        if self.moves.values().any(|m| {
+        if self.tasks.values().any(|task| {
+            task.history
+                .last()
+                .is_none_or(|e| !e.succeeded() && !e.cancelled())
+        }) || self.moves.values().any(|m| {
             matches!(
                 m.state,
                 ActionState::Started
@@ -2227,6 +3031,7 @@ impl Cycle {
         }
         self.stopped = false;
         self.control_unknown = false;
+        self.restart_cut = None;
         Ok(())
     }
 
@@ -2285,5 +3090,153 @@ impl Cycle {
             .pending_reserved
             .checked_add(self.other_reserved)
             .expect("admission bounds aggregate reservations")
+    }
+
+    pub fn sync_task(
+        &mut self,
+        key: u64,
+        broker: &Broker,
+        control: &Control,
+        world: &World,
+        trust: &Trust,
+    ) -> Result<MoveSpec, Error> {
+        let task = self.tasks.get(&key).ok_or(Error::Denied)?;
+        let action = self.moves.get(&key).ok_or(Error::Invalid)?;
+        let spec = action.spec;
+        let started_at = action.started_at.ok_or(Error::Stale)?;
+        if action.attempts != task.attempt
+            || !matches!(
+                action.state,
+                ActionState::Checking
+                    | ActionState::Review
+                    | ActionState::Verified
+                    | ActionState::Cancelled
+            )
+        {
+            return Err(Error::Denied);
+        }
+        let (receipt, receiver) = trust.task_evidence(key, &task.pin)?;
+        if !receipt.matches(&task.pin)
+            || !receipt.issued_by(control)
+            || receipt.key() != key
+            || receipt.body() != task.body
+            || receiver.disposition == Disposition::Pending
+            || broker.disposition(control, key)? != receiver.disposition
+        {
+            return Err(Error::KeyConflict);
+        }
+        broker.check_task_receipt(control, world, receipt)?;
+        let deadline = self
+            .completed
+            .get(&self.eval_id(spec.evaluation_id))
+            .ok_or(Error::Invalid)?
+            .request
+            .outcome
+            .deadline;
+        let mut audit = TaskAudit {
+            spec,
+            body: task.body,
+            attempt: task.attempt,
+            started_at,
+            deadline,
+            grant_id: receipt.grant_id(),
+            retry_count: receipt.retry_count(),
+            copy: receipt.timing(Stage::Copy),
+            removal: receipt.timing(Stage::Remove),
+            receipt_state: receipt.state(),
+            finding: receipt.finding(),
+            receiver,
+            used: receipt.used(),
+            pending: receipt.pending(),
+            settled: receipt.settled(),
+            action: action.state,
+            confirmed_at: None,
+            closure: None,
+        };
+        if action.split_copy
+            && !action.removal_attempted
+            && (audit.removal.is_some()
+                || audit.finding == Finding::Verified
+                || audit.receipt_state == ActionState::Verified)
+        {
+            return Err(Error::Denied);
+        }
+        let now = world.now()?;
+        if self.boot_id != Some(now.boot_id) || now.boot_id < started_at.boot_id {
+            return Err(Error::Unknown);
+        }
+        let restored = now.boot_id > started_at.boot_id;
+        audit.confirmed_at = audit.confirm(world, now);
+        if audit.cancelled() && audit.receiver.goal == GoalState::Dropped {
+            audit.closure = Some(HeldClosure::SeparateHumanAbandonment);
+        }
+        if audit.check_replay(
+            task.history.last(),
+            restored,
+            self.goal_state(action.goal_id),
+        )? {
+            return Ok(spec);
+        }
+        // 정산과 두 종결을 한 사본에 반영한다.
+        let mut next = self.clone();
+        next.apply_task_movement(&mut audit)?;
+        let goal = action.goal_id;
+        let succeeded = audit.succeeded();
+        if restored && succeeded {
+            return Err(Error::Unknown);
+        }
+        if !succeeded && next.goal_state(goal) == Some(GoalState::Active) {
+            next.transition_goal(goal, GoalEvent::Blocked)?;
+            next.moves.get_mut(&key).ok_or(Error::Invalid)?.held_attempt = Some(task.attempt);
+        }
+        if let Some(reason) = audit.closure
+            && next.goal_state(goal) == Some(GoalState::Held)
+        {
+            next.transition_goal(goal, GoalEvent::CloseHeld(reason))?;
+        }
+        next.tasks
+            .get_mut(&key)
+            .ok_or(Error::Invalid)?
+            .history
+            .push(audit);
+        *self = next;
+        Ok(spec)
+    }
+
+    fn apply_task_movement(&mut self, audit: &mut TaskAudit) -> Result<(), Error> {
+        let Some(at) = audit.confirmed_at else {
+            return Ok(());
+        };
+        let key = audit.spec.key;
+        if audit.action == ActionState::Checking && audit.finding == Finding::Partial {
+            audit.action = self.transition_move(key, ActionEvent::PartialEffect)?;
+            self.moves.get_mut(&key).ok_or(Error::Invalid)?.partial = true;
+        }
+        let event = match audit.action {
+            ActionState::Checking if audit.finding == Finding::Verified => {
+                ActionEvent::VerificationProven
+            }
+            ActionState::Review if audit.finding == Finding::Partial && audit.cancelled() => {
+                ActionEvent::ReconciledHumanAbandonment
+            }
+            _ => return Ok(()),
+        };
+        // 대조된 사본의 실제 바이트만 이동 예약에서 정산한다.
+        let bytes = audit.body.item.bytes;
+        let measured = Budget {
+            read_bytes: bytes,
+            write_bytes: bytes,
+            ..Budget::default()
+        };
+        self.settle_effect_measurement(
+            self.eval_id(audit.spec.evaluation_id),
+            audit.spec,
+            Some(measured),
+        )?;
+        audit.action = self.transition_move(key, event)?;
+        if audit.action == ActionState::Verified {
+            self.moves.get_mut(&key).ok_or(Error::Invalid)?.verified_at = Some(at);
+        }
+        Ok(())
     }
 }
